@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -202,5 +203,37 @@ func TestZenFreeUsageLimitDoesNotCoolDownAccount(t *testing.T) {
 	}
 	if acct := pool.Acquire(); acct == nil {
 		t.Fatalf("account not acquirable after free-model quota 429")
+	}
+}
+
+// A synthesized session decodes to a recent date: the free tier answers a
+// session dated far from now (the old hash-derived 1970 one) with a
+// "Free usage limit reached" 429 on every request.
+func TestCanonicalSessionIDHasRecentTimestamp(t *testing.T) {
+	now := time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC)
+	zenNow = func() time.Time { return now }
+	defer func() { zenNow = time.Now }()
+	for _, seed := range []string{"a", "b", "conversation-42", "ses_legacy"} {
+		id := canonicalizeSessionID(seed)
+		if !descendingTimePartPattern.MatchString(id[4:16]) {
+			t.Fatalf("%s: time part %q not descending()", seed, id[4:16])
+		}
+		raw, _ := hex.DecodeString(id[4:16])
+		var v uint64
+		for _, b := range raw {
+			v = v<<8 | uint64(b)
+		}
+		ms := int64((^v & 0xFFFFFFFFFFFF) >> 12) // low 36 bits of the ms timestamp
+		nowMs := now.UnixMilli() & (1<<36 - 1)
+		diff := nowMs - ms
+		if diff < 0 {
+			diff += 1 << 36
+		}
+		if time.Duration(diff)*time.Millisecond > zenSessionTimestampWindow+24*time.Hour {
+			t.Fatalf("%s: session dated %v before now", seed, time.Duration(diff)*time.Millisecond)
+		}
+		if canonicalizeSessionID(seed) != id {
+			t.Fatalf("%s: not stable", seed)
+		}
 	}
 }

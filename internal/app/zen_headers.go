@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // zenCLIVersion is the opencode CLI version this gateway impersonates. It is
@@ -99,15 +100,28 @@ func canonicalizeSessionID(signal string) string {
 	return "ses_" + timePart + randomPart
 }
 
-// descendingTimePart renders six bytes as the official client's
-// Identifier.descending() layout: a timestamp shifted into the top of a 48-bit
-// word, ORed with counter 1, then bitwise-NOT-ed so the low 12 hex digits read
-// "ffe". The input bytes only vary the high bits, so the counter window the
-// free tier requires is always satisfied.
+// zenSessionTimestampWindow bounds how far before today a synthesized
+// session's timestamp may fall. The free tier derives a risk window from the
+// session date: one more than about a year away in either direction is
+// answered with HTTP 429 "Free usage limit reached" — the same message a
+// genuinely exhausted IP receives (opencode2api, internal/identity). A month
+// leaves room for clock skew while never approaching that edge.
+const zenSessionTimestampWindow = 30 * 24 * time.Hour
+
+// zenNow is the clock session timestamps are drawn from; tests override it.
+var zenNow = time.Now
+
+// descendingTimePart renders a plausible recent timestamp in the official
+// client's Identifier.descending() layout: a millisecond timestamp shifted
+// into the top of a 48-bit word, ORed with counter 1, then bitwise-NOT-ed so
+// the low 12 hex digits read "ffe". The date is today's UTC midnight minus a
+// hash-derived offset within zenSessionTimestampWindow, so the id stays stable
+// for a whole day per input and its date never leaves the accepted window.
 func descendingTimePart(hash []byte) string {
-	current := (uint64(hash[0])<<28 | uint64(hash[1])<<20 | uint64(hash[2])<<12 |
-		uint64(hash[3])<<4 | uint64(hash[4])>>4) << 12
-	current |= 1
+	window := uint64(zenSessionTimestampWindow / time.Millisecond)
+	offset := (uint64(hash[0])<<24 | uint64(hash[1])<<16 | uint64(hash[2])<<8 | uint64(hash[3])) % window
+	base := zenNow().UTC().Truncate(24 * time.Hour).Add(-time.Duration(offset) * time.Millisecond)
+	current := uint64(base.UnixMilli())<<12 | 1
 	inverted := ^current & 0xFFFFFFFFFFFF
 	return hex.EncodeToString([]byte{
 		byte(inverted >> 40), byte(inverted >> 32), byte(inverted >> 24),
