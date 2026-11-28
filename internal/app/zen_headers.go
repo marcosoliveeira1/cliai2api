@@ -254,3 +254,66 @@ func setZenResponsesHeaders(h http.Header, apiKey string, ids ZenRequestIDs) {
 	h.Set("x-opencode-session-id", ids.SessionID)
 	h.Set("User-Agent", zenUpstreamUserAgent(ids.UserAgent))
 }
+
+// zenV2ClientVersion is the OpenCode 2.x CLI release claimed on the v2
+// /inference lane. The gate checks the User-Agent shape, not the number.
+const zenV2ClientVersion = "2.1.1"
+
+// zenV2UserAgent is the "opencode/<channel>/<version>/<name>" User-Agent the
+// 2.x CLI sends; the v2 gate fingerprints this shape.
+const zenV2UserAgent = "opencode/latest/" + zenV2ClientVersion + "/cli"
+
+// zenV2UserAgentPattern matches a caller that already speaks the 2.x shape.
+var zenV2UserAgentPattern = regexp.MustCompile(`^opencode/[^/\s]+/[^/\s]+/[^/\s]+$`)
+
+// zenV2UpstreamUserAgent keeps a genuine 2.x caller UA and otherwise claims
+// the default 2.x CLI. A 1.x UA is never forwarded to the v2 lane.
+func zenV2UpstreamUserAgent(inbound string) string {
+	if ua := strings.TrimSpace(inbound); zenV2UserAgentPattern.MatchString(ua) {
+		return ua
+	}
+	return zenV2UserAgent
+}
+
+// zenProjectHexPattern is the bare 40-hex project id both CLI generations send.
+var zenProjectHexPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// zenV2ProjectID keeps a 40-hex (or "global") project verbatim and hashes
+// anything else into that shape: the v2 gate rejects prj_* style ids.
+func zenV2ProjectID(project string) string {
+	if project == "global" || zenProjectHexPattern.MatchString(project) {
+		return project
+	}
+	sum := sha256.Sum256([]byte("opencode-project\x00" + project))
+	return hex.EncodeToString(sum[:20])
+}
+
+// setZenV2Headers applies the OpenCode 2.x CLI header set the v2 /inference
+// gate expects. Unlike the 1.x set it carries x-opencode-session-id and no
+// x-opencode-request / x-opencode-parent / prompt_cache_key headers: the v2
+// gate answers 403 FreeTierError when x-opencode-request is present.
+func setZenV2Headers(h http.Header, apiKey string, ids ZenRequestIDs) {
+	h.Set("Authorization", "Bearer "+apiKey)
+	h.Set("x-opencode-client", ids.Client)
+	if ids.OrgID != "" {
+		h.Set("x-opencode-org-id", ids.OrgID)
+	}
+	h.Set("x-opencode-project", zenV2ProjectID(ids.ProjectID))
+	h.Set("x-opencode-session", ids.SessionID)
+	h.Set("x-opencode-session-id", ids.SessionID)
+	h.Set("x-session-affinity", ids.SessionID)
+	h.Set("X-Session-Id", ids.SessionID)
+	h.Set("User-Agent", zenV2UpstreamUserAgent(ids.UserAgent))
+}
+
+// zenUpstreamPath returns the route for path ("/v1/chat/completions",
+// "/v1/responses") on base. The 2.x CLI groups /inference routes by provider
+// family, so the OpenAI-protocol routes sit under /openai there; any other
+// origin keeps the flat route.
+func zenUpstreamPath(base, path string) string {
+	base = strings.TrimRight(base, "/")
+	if strings.HasSuffix(base, "/inference") {
+		return base + "/openai" + path
+	}
+	return base + path
+}

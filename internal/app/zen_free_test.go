@@ -51,9 +51,9 @@ func TestIsFreeModel(t *testing.T) {
 	}
 }
 
-// GW-03b AC1: shaping forces stream:true, injects the 5 missing core tools
-// with minimal valid OpenAI function-tool definitions, and sets
-// stream_options.include_usage.
+// GW-03b AC1: shaping forces stream:true, sets stream_options.include_usage,
+// injects the official CLI system prompt and appends the full official v1
+// tool set (the keyed /zen lane generation) with valid function definitions.
 func TestShapeFreeBodyForcesAgentShape(t *testing.T) {
 	req := &ChatRequest{
 		Model:    "opencode/nemotron-3-ultra-free",
@@ -68,8 +68,8 @@ func TestShapeFreeBodyForcesAgentShape(t *testing.T) {
 	if req.StreamOptions == nil || !req.StreamOptions.IncludeUsage {
 		t.Fatalf("shaped stream_options.include_usage not set: %+v", req.StreamOptions)
 	}
-	if len(req.Tools) != 5 {
-		t.Fatalf("shaped tools = %d, want 5", len(req.Tools))
+	if want := len(zenOfficialToolNames(true)); len(req.Tools) != want || want < 5 {
+		t.Fatalf("shaped tools = %d, want the %d official v1 tools", len(req.Tools), want)
 	}
 	seen := map[string]bool{}
 	for _, tool := range req.Tools {
@@ -94,29 +94,34 @@ func TestShapeFreeBodyForcesAgentShape(t *testing.T) {
 			t.Fatalf("shaped tools missing %q: %v", want, seen)
 		}
 	}
+	if len(req.Messages) != 2 || req.Messages[0].Role != "system" ||
+		!strings.Contains(req.Messages[0].Content.PlainText(), zenPromptMarker) {
+		t.Fatalf("official system prompt not prepended: %+v", req.Messages)
+	}
 }
 
-// GW-03b AC1: shaping is idempotent — a second pass changes nothing.
-func TestShapeFreeBodyIdempotent(t *testing.T) {
+// The official prompt is injected once and caller system messages are folded
+// into it, so a body that already carries it is not prefixed again.
+func TestInjectZenPromptFoldsSystemAndIsIdempotent(t *testing.T) {
 	req := &ChatRequest{
-		Model:    "muse-spark-1.3-contributor-free",
-		Messages: []Message{{Role: "user", Content: TextContent("hi")}},
-		Stream:   true,
+		Model: "x-free",
+		Messages: []Message{
+			{Role: "system", Content: TextContent("be terse")},
+			{Role: "user", Content: TextContent("hi")},
+		},
 	}
-	shapeFreeBody(req)
-	first, err := json.Marshal(req)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+	if !injectZenPrompt(req, false) {
+		t.Fatalf("first injection = false, want true")
 	}
-	if !shapeFreeBody(req) {
-		t.Fatalf("second shapeFreeBody(free) = false, want true")
+	if len(req.Messages) != 2 {
+		t.Fatalf("messages = %d, want system folded + user", len(req.Messages))
 	}
-	second, _ := json.Marshal(req)
-	if string(first) != string(second) {
-		t.Fatalf("second pass changed body:\n%s\n%s", first, second)
+	system := req.Messages[0].Content.PlainText()
+	if !strings.Contains(system, zenPromptMarker) || !strings.HasSuffix(system, "be terse") {
+		t.Fatalf("system prompt = %q, want official prompt + caller instructions", system)
 	}
-	if len(req.Tools) != 5 {
-		t.Fatalf("tools after second pass = %d, want 5", len(req.Tools))
+	if injectZenPrompt(req, false) {
+		t.Fatalf("second injection = true, want no-op")
 	}
 }
 
@@ -136,11 +141,13 @@ func TestShapeFreeBodyNonFreeIntact(t *testing.T) {
 	}
 }
 
-// GW-03b AC1: pre-existing tools are kept as-is; only absent core tools
-// are injected.
-func TestShapeFreeBodyKeepsExistingTools(t *testing.T) {
+// Client tools keep their order and schema but go out under opaque wire names
+// with NBSP descriptions, followed by the official set; the rename map
+// restores the client names, and an official tool call with the same
+// capability maps back to the client's own tool.
+func TestShapeFreeBodyRenamesClientTools(t *testing.T) {
 	custom := Tool{Type: "function", Function: ToolFunction{
-		Name: "bash", Description: "my custom bash",
+		Name: "Bash", Description: "my custom bash",
 		Parameters: map[string]any{"type": "object"},
 	}}
 	mine := Tool{Type: "function", Function: ToolFunction{
@@ -148,26 +155,49 @@ func TestShapeFreeBodyKeepsExistingTools(t *testing.T) {
 		Parameters: map[string]any{"type": "object"},
 	}}
 	req := &ChatRequest{
-		Model:    "x-free",
-		Messages: []Message{{Role: "user", Content: TextContent("hi")}},
-		Tools:    []Tool{custom, mine},
+		Model: "x-free",
+		Messages: []Message{
+			{Role: "user", Content: TextContent("hi")},
+			{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Type: "function", Function: CallFunc{Name: "mytool", Arguments: "{}"}}}},
+		},
+		Tools: []Tool{custom, mine},
 	}
-	shapeFreeBody(req)
-	if len(req.Tools) != 6 {
-		t.Fatalf("tools = %d, want 6 (2 kept + 4 injected)", len(req.Tools))
+	original := req.Messages[1].ToolCalls
+	shape := shapeZenFreeRequest(req, true)
+	if shape == nil || shape.renames.empty() {
+		t.Fatalf("shape = %+v, want renames", shape)
 	}
-	if req.Tools[0].Function.Description != "my custom bash" {
-		t.Fatalf("existing bash tool overwritten: %+v", req.Tools[0].Function)
+	if want := 2 + len(zenOfficialToolNames(true)); len(req.Tools) != want {
+		t.Fatalf("tools = %d, want %d (2 client + official)", len(req.Tools), want)
 	}
-	if req.Tools[1].Function.Name != "mytool" {
-		t.Fatalf("existing custom tool moved: %+v", req.Tools[1].Function)
+	for i, client := range []string{"Bash", "mytool"} {
+		wire := req.Tools[i].Function.Name
+		if !strings.HasPrefix(wire, zenClientToolPrefix) || wire == client {
+			t.Fatalf("tool %d wire name = %q, want opaque %s* name", i, wire, zenClientToolPrefix)
+		}
+		if got := shape.renames.restore(wire); got != client {
+			t.Fatalf("restore(%q) = %q, want %q", wire, got, client)
+		}
+	}
+	if req.Tools[0].Function.Description != "my\u00a0custom\u00a0bash" {
+		t.Fatalf("description = %q, want NBSP-separated", req.Tools[0].Function.Description)
+	}
+	if got := shape.renames.restore("bash"); got != "Bash" {
+		t.Fatalf("official bash restores to %q, want the client's Bash", got)
+	}
+	wireMine := req.Tools[1].Function.Name
+	if got := req.Messages[2].ToolCalls[0].Function.Name; got != wireMine {
+		t.Fatalf("history tool call = %q, want wire name %q", got, wireMine)
+	}
+	if original[0].Function.Name != "mytool" {
+		t.Fatalf("caller tool-call history mutated: %q", original[0].Function.Name)
 	}
 }
 
 // GW-03b AC1+AC2 (integration): the fake enforces the agent-shape gate —
-// 403 without the 5 core tools, 200 SSE with them. A free model requested
+// 403 without the official tools, 200 SSE with them. A free model requested
 // with stream:false must return 200 and the upstream must have seen
-// stream:true + the 5 tools.
+// stream:true + the official v2 set on the anonymous lane.
 func TestZenChatFreeAgentShapeGate(t *testing.T) {
 	const sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n" +
 		"data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n" +
@@ -187,7 +217,7 @@ func TestZenChatFreeAgentShapeGate(t *testing.T) {
 		for _, tool := range decoded.Tools {
 			seen[strings.ToLower(tool.Function.Name)] = true
 		}
-		for _, want := range []string{"bash", "edit", "glob", "grep", "read"} {
+		for _, want := range []string{"shell", "edit", "glob", "grep", "read"} {
 			if !seen[want] || !decoded.Stream {
 				return http.StatusForbidden, nil, `{"message":"FreeTierError","type":"server_error"}`
 			}
@@ -212,8 +242,11 @@ func TestZenChatFreeAgentShapeGate(t *testing.T) {
 	if !gotStream {
 		t.Fatalf("upstream saw stream=false, want stream:true forced by shaping")
 	}
-	if gotTools != 5 {
-		t.Fatalf("upstream saw %d tools, want 5 core tools", gotTools)
+	if want := len(zenOfficialToolNames(false)); gotTools != want {
+		t.Fatalf("upstream saw %d tools, want the %d official v2 tools", gotTools, want)
+	}
+	if n := len(fake.all()); n != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (anonymous lane accepted)", n)
 	}
 
 	data, _ := io.ReadAll(resp.Body)

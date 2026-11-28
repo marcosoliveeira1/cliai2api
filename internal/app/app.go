@@ -167,6 +167,7 @@ Use the local client key above as the Bearer token for your OpenAI client.
 		zenPool = NewAccountPool(gc.Accounts)
 	}
 	zen := NewZenClientWithPool(zenPool, cfg.GatewayBaseURL(GatewayZen))
+	zen.SetAnonymousBaseURL(cfg.GatewayAnonymousBaseURL(GatewayZen))
 	if k := cfg.ZenAnonymousKey(); k != "" {
 		zen.SetAnonymousKey(k)
 		log.Printf("zen free-tier: using overridden anonymous credential")

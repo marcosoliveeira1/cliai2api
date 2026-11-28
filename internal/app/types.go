@@ -23,6 +23,63 @@ type ChatRequest struct {
 	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
 	Tools               []Tool         `json:"tools,omitempty"`
 	StreamOptions       *StreamOptions `json:"stream_options,omitempty"`
+
+	// Extras holds every request field this gateway does not model, preserved
+	// verbatim across the decode/marshal cycle. Without it, sampling and
+	// provider options (temperature, top_p, reasoning_effort, response_format,
+	// stop, seed, …) were silently dropped before reaching the upstream.
+	Extras map[string]json.RawMessage `json:"-"`
+}
+
+// chatRequestKnownKeys are the top-level fields decoded into ChatRequest.
+// Everything else is kept in Extras.
+var chatRequestKnownKeys = []string{
+	"model", "messages", "stream", "max_tokens", "max_completion_tokens",
+	"tools", "stream_options",
+}
+
+// UnmarshalJSON decodes the modelled fields and preserves the rest in Extras.
+func (r *ChatRequest) UnmarshalJSON(data []byte) error {
+	type chatRequestAlias ChatRequest
+	var known chatRequestAlias
+	if err := json.Unmarshal(data, &known); err != nil {
+		return err
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	for _, key := range chatRequestKnownKeys {
+		delete(all, key)
+	}
+	*r = ChatRequest(known)
+	if len(all) > 0 {
+		r.Extras = all
+	}
+	return nil
+}
+
+// MarshalJSON re-emits the modelled fields together with the preserved extras.
+// A modelled field always wins over an extra with the same name.
+func (r ChatRequest) MarshalJSON() ([]byte, error) {
+	type chatRequestAlias ChatRequest
+	base, err := json.Marshal(chatRequestAlias(r))
+	if err != nil {
+		return nil, err
+	}
+	if len(r.Extras) == 0 {
+		return base, nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(base, &object); err != nil {
+		return nil, err
+	}
+	for key, value := range r.Extras {
+		if _, exists := object[key]; !exists {
+			object[key] = value
+		}
+	}
+	return json.Marshal(object)
 }
 
 type StreamOptions struct {

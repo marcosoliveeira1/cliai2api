@@ -42,8 +42,8 @@ func TestZenChatFreeUsesAnonymousFirst(t *testing.T) {
 	}
 }
 
-// Free responses-lane models (muse-spark-*-free) convert with agent tools
-// injected and go out under the public credential.
+// Free responses-lane models (muse-spark-*-free) convert with the official v2
+// agent tools injected and go out under the public credential.
 func TestZenResponsesFreeUsesAnonymousFirst(t *testing.T) {
 	fake := newZenFake(t, func(call int, r *http.Request) (int, map[string]string, string) {
 		if r.Header.Get("Authorization") != "Bearer "+zenAnonymousKey {
@@ -81,7 +81,7 @@ func TestZenResponsesFreeUsesAnonymousFirst(t *testing.T) {
 			names[strings.ToLower(m["name"].(string))] = true
 		}
 	}
-	for _, want := range []string{"bash", "edit", "glob", "grep", "read"} {
+	for _, want := range []string{"shell", "edit", "glob", "grep", "read"} {
 		if !names[want] {
 			t.Errorf("anonymous tools missing %q: %v", want, names)
 		}
@@ -194,24 +194,5 @@ func TestZenSkipAnonymousLane(t *testing.T) {
 	}
 	if acct == nil || acct.Name == "anonymous(free-tier)" {
 		t.Errorf("acct = %+v, want keyed account", acct)
-	}
-}
-
-func TestEnsureFreeToolsInjectsWithoutTouchingStream(t *testing.T) {
-	req := zenChatReq("opencode/muse-spark-1.3-contributor-free")
-	req.Stream = false
-	ensureFreeTools(req)
-	if req.Stream {
-		t.Error("Stream mutated, want untouched")
-	}
-	if req.StreamOptions != nil {
-		t.Error("StreamOptions set, want untouched")
-	}
-	if len(req.Tools) != 5 {
-		t.Fatalf("tools = %d, want 5 core tools", len(req.Tools))
-	}
-	ensureFreeTools(req)
-	if len(req.Tools) != 5 {
-		t.Errorf("tools = %d after second pass, want idempotent 5", len(req.Tools))
 	}
 }

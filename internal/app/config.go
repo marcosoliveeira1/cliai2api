@@ -24,6 +24,10 @@ func (a AccountConfig) IsEnabled() bool {
 const (
 	DefaultCmdcodeBaseURL = "https://api.commandcode.ai"
 	DefaultZenBaseURL     = "https://opencode.ai/zen"
+	// DefaultZenAnonymousBaseURL is the v2 free-tier origin. The anonymous
+	// lane speaks the OpenCode 2.x request shape; the keyed /zen lane speaks
+	// the 1.x shape.
+	DefaultZenAnonymousBaseURL = "https://opencode.ai/inference"
 )
 
 // GatewayZen is the config key for the Zen upstream under gateways:. The
@@ -52,6 +56,10 @@ type GatewayConfig struct {
 	// operator has their own zen API key and the anonymous credential is
 	// broken or undesired.
 	SkipAnonymousLane bool `yaml:"skip_anonymous_lane,omitempty"`
+	// AnonymousBaseURL overrides the free-tier origin. Empty keeps the
+	// built-in v2 default (https://opencode.ai/inference); the keyed lane
+	// keeps using BaseURL.
+	AnonymousBaseURL string `yaml:"anonymous_base_url,omitempty"`
 }
 
 // ClientKeyConfig is one local bearer key that clients use to call this
@@ -107,9 +115,10 @@ type Config struct {
 }
 
 // gatewaySectionHasData reports whether a gateway section carries anything
-// worth persisting (accounts, base URL, or the legacy single-key field).
+// worth persisting (accounts, base URLs, or the legacy single-key field).
 func gatewaySectionHasData(gc *GatewayConfig) bool {
-	return gc != nil && (len(gc.Accounts) > 0 || gc.BaseURL != "" || gc.APIKey != "")
+	return gc != nil && (len(gc.Accounts) > 0 || gc.BaseURL != "" || gc.APIKey != "" ||
+		gc.AnonymousBaseURL != "" || gc.AnonymousKey != "" || gc.SkipAnonymousLane)
 }
 
 // migrateSectionAPIKeys folds a gateway section's legacy single api_key field
@@ -198,6 +207,17 @@ func (c *Config) GatewayBaseURL(name string) string {
 	defer c.mu.RUnlock()
 	if gc := c.Gateways[name]; gc != nil {
 		return gc.BaseURL
+	}
+	return ""
+}
+
+// GatewayAnonymousBaseURL returns the free-tier origin override of the named
+// gateway. Empty means the caller should use the built-in default.
+func (c *Config) GatewayAnonymousBaseURL(name string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if gc := c.Gateways[name]; gc != nil {
+		return strings.TrimSpace(gc.AnonymousBaseURL)
 	}
 	return ""
 }

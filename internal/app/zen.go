@@ -49,6 +49,11 @@ type ZenClient struct {
 	Base   string
 	Client *http.Client
 
+	// anonBase overrides the free-tier origin; empty derives it from Base
+	// (see zenDefaultAnonymousBaseURL). The keyed lane keeps Base, which
+	// speaks the v1 /zen shape.
+	anonBase string
+
 	// anonymousKey is the credential used for the free-tier lane and
 	// anonAccount is its logging/usage stand-in. They default to the package
 	// defaults and are replaced by SetAnonymousKey when overridden.
@@ -60,6 +65,8 @@ type ZenClient struct {
 
 	// baseURLMu guards Base, which the admin API can update at runtime.
 	baseURLMu sync.RWMutex
+	// anonBaseMu guards anonBase, which startup wires from config.
+	anonBaseMu sync.RWMutex
 }
 
 var _ Gateway = (*ZenClient)(nil)
@@ -75,6 +82,40 @@ func NewZenClientWithPool(pool *AccountPool, baseURL string) *ZenClient {
 		anonymousKey: zenAnonymousKey,
 		anonAccount:  anonymousAccount,
 	}
+}
+
+// zenDefaultAnonymousBaseURL picks the free-tier origin when none is
+// configured: the official v2 /inference lane when the keyed base is the
+// official /zen origin, otherwise the keyed base itself. A custom origin (a
+// relay, a mirror, a test fake) is never silently bypassed for the real
+// opencode.ai endpoint.
+func zenDefaultAnonymousBaseURL(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" || base == DefaultZenBaseURL {
+		return DefaultZenAnonymousBaseURL
+	}
+	return base
+}
+
+// SetAnonymousBaseURL overrides the free-tier origin. An empty URL restores
+// the default derived from the keyed base (see zenDefaultAnonymousBaseURL).
+func (z *ZenClient) SetAnonymousBaseURL(url string) {
+	url = strings.TrimSpace(url)
+	z.anonBaseMu.Lock()
+	defer z.anonBaseMu.Unlock()
+	z.anonBase = strings.TrimRight(url, "/")
+}
+
+// AnonymousBaseURL returns the free-tier origin: the override when set,
+// otherwise the default derived from the current keyed base.
+func (z *ZenClient) AnonymousBaseURL() string {
+	z.anonBaseMu.RLock()
+	override := z.anonBase
+	z.anonBaseMu.RUnlock()
+	if override != "" {
+		return override
+	}
+	return zenDefaultAnonymousBaseURL(z.BaseURL())
 }
 
 // SetAnonymousKey overrides the free-tier credential at startup. An empty key
@@ -173,41 +214,51 @@ func (z *ZenClient) ChatWithHeaders(ctx context.Context, req *ChatRequest, inbou
 	if !known {
 		log.Printf("[WARN] unknown zen model family %q, falling back to chat passthrough", out.Model)
 	}
-	// Free-tier lane only serves agent-shape streaming (issues §1): rewrite
-	// chat requests before the upstream sees them. Muse Spark free variants
-	// use the Responses API and must retain the caller's request shape instead.
-	shaped := family == zenFamilyChat && shapeFreeBody(&out)
-	wantCollapse := shaped && !req.Stream
-	body, err := json.Marshal(&out)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshal zen request: %w", err)
-	}
 
 	// One session per logical request: failover retries keep the same IDs so
 	// prompt-cache affinity holds across keys.
 	ids := DeriveZenRequestIDs(inbound)
+	free := IsFreeModel(out.Model)
 
 	if family == zenFamilyResponses {
-		// Responses free models need the same agent-shape tools the chat
-		// lane gets from shapeFreeBody; the converter only forwards
-		// declared tools, and the anonymous tier rejects tool-less calls.
-		if IsFreeModel(out.Model) {
-			ensureFreeTools(&out)
-		}
-		responsesBody, err := chatRequestToResponses(&out, ids)
-		if err != nil {
-			return nil, nil, &invalidRequestError{message: "cannot convert chat request for Zen Responses: " + err.Error()}
-		}
-		return z.chatResponses(ctx, &out, req.Stream, responsesBody, ids)
+		return z.chatResponses(ctx, &out, req.Stream, ids, free)
 	}
+	return z.chatChat(ctx, &out, req.Stream, ids, free)
+}
+
+// chatChat runs the chat-completions lane. Free models are shaped per lane:
+// the keyed /zen fallback speaks the 1.x shape, the anonymous /inference lane
+// speaks the 2.x shape.
+func (z *ZenClient) chatChat(ctx context.Context, req *ChatRequest, wantStream bool, ids ZenRequestIDs, free bool) (*http.Response, *Account, error) {
+	keyedReq := cloneZenChatRequest(req)
+	var keyedShape *zenShapedRequest
+	if free {
+		keyedShape = shapeZenFreeRequest(keyedReq, true)
+	}
+	keyedBody, err := json.Marshal(keyedReq)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal zen request: %w", err)
+	}
+	wantCollapse := keyedShape != nil && !wantStream
 
 	// Free-tier lane: the upstream only serves *-free models to the shared
 	// public credential. Try it before the keyed accounts.
-	if IsFreeModel(out.Model) && !z.skipAnonymous {
-		if resp, acct, err := z.chatAnonymous(ctx, body, ids, wantCollapse, bareModel(req.Model)); err == nil {
+	if free && !z.skipAnonymous {
+		anonReq := cloneZenChatRequest(req)
+		anonShape := shapeZenFreeRequest(anonReq, false)
+		// The 2.x client puts this ceiling on every chat body; a caller's
+		// own limit still wins.
+		if anonReq.MaxTokens == 0 && anonReq.MaxCompletionTokens == 0 {
+			anonReq.MaxCompletionTokens = zenV2CompletionLimit
+		}
+		anonBody, aerr := json.Marshal(anonReq)
+		if aerr != nil {
+			return nil, nil, fmt.Errorf("marshal zen request: %w", aerr)
+		}
+		if resp, acct, aerr := z.chatAnonymous(ctx, anonBody, ids, wantCollapse, req.Model, anonShape); aerr == nil {
 			return resp, acct, nil
 		} else {
-			log.Printf("[WARN] anonymous free-tier attempt for %q failed, falling back to accounts: %v", out.Model, err)
+			log.Printf("[WARN] anonymous free-tier attempt for %q failed, falling back to accounts: %v", req.Model, aerr)
 		}
 	}
 
@@ -231,17 +282,17 @@ func (z *ZenClient) ChatWithHeaders(ctx context.Context, req *ChatRequest, inbou
 			break
 		}
 		lastAcct = acct
-		resp, err := z.doChat(ctx, body, acct.APIKey, ids)
+		resp, err := z.doChat(ctx, z.BaseURL(), keyedBody, acct.APIKey, ids, false)
 		if err == nil {
 			acct.RecordSuccess()
 			if wantCollapse {
-				collapsed, cerr := collapseStream(resp, bareModel(req.Model))
+				collapsed, cerr := collapseStream(resp, req.Model)
 				if cerr != nil {
 					return nil, acct, cerr
 				}
-				return collapsed, acct, nil
+				return wrapZenToolNames(collapsed, keyedShape), acct, nil
 			}
-			return resp, acct, nil
+			return wrapZenToolNames(resp, keyedShape), acct, nil
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, acct, err
@@ -280,10 +331,11 @@ func (z *ZenClient) ChatWithHeaders(ctx context.Context, req *ChatRequest, inbou
 }
 
 // chatAnonymous serves one chat-lane request through the shared public
-// credential the free tier requires. It mirrors the keyed success path
-// (including stream collapse) without touching any pool account.
-func (z *ZenClient) chatAnonymous(ctx context.Context, body []byte, ids ZenRequestIDs, wantCollapse bool, model string) (*http.Response, *Account, error) {
-	resp, err := z.doChat(ctx, body, z.anonymousKey, ids)
+// credential the free tier requires, on the v2 /inference origin. It mirrors
+// the keyed success path (including stream collapse and tool-name restore)
+// without touching any pool account.
+func (z *ZenClient) chatAnonymous(ctx context.Context, body []byte, ids ZenRequestIDs, wantCollapse bool, model string, shape *zenShapedRequest) (*http.Response, *Account, error) {
+	resp, err := z.doChat(ctx, z.AnonymousBaseURL(), body, z.anonymousKey, ids, true)
 	if err != nil {
 		return nil, z.anonAccount, err
 	}
@@ -293,9 +345,35 @@ func (z *ZenClient) chatAnonymous(ctx context.Context, body []byte, ids ZenReque
 		if cerr != nil {
 			return nil, z.anonAccount, cerr
 		}
-		return collapsed, z.anonAccount, nil
+		return wrapZenToolNames(collapsed, shape), z.anonAccount, nil
 	}
-	return resp, z.anonAccount, nil
+	return wrapZenToolNames(resp, shape), z.anonAccount, nil
+}
+
+// wrapZenToolNames restores the client tool names in a relayed response body.
+func wrapZenToolNames(resp *http.Response, shape *zenShapedRequest) *http.Response {
+	if resp == nil || shape == nil || shape.renames.empty() {
+		return resp
+	}
+	resp.Body = io.NopCloser(newZenToolNameReader(resp.Body, shape.renames))
+	resp.ContentLength = -1
+	return resp
+}
+
+// cloneZenChatRequest copies the parts shaping mutates so the keyed and
+// anonymous lanes can be shaped independently from the same caller request.
+func cloneZenChatRequest(req *ChatRequest) *ChatRequest {
+	if req == nil {
+		return nil
+	}
+	out := *req
+	out.Messages = append([]Message(nil), req.Messages...)
+	out.Tools = append([]Tool(nil), req.Tools...)
+	if req.StreamOptions != nil {
+		options := *req.StreamOptions
+		out.StreamOptions = &options
+	}
+	return &out
 }
 
 // isNonRetryableClientResponse reports whether an upstream error is
@@ -329,13 +407,21 @@ func bareModel(model string) string {
 	return model
 }
 
-func (z *ZenClient) doChat(ctx context.Context, body []byte, apiKey string, ids ZenRequestIDs) (*http.Response, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", z.BaseURL()+"/v1/chat/completions", bytes.NewReader(body))
+func (z *ZenClient) doChat(ctx context.Context, base string, body []byte, apiKey string, ids ZenRequestIDs, v2 bool) (*http.Response, error) {
+	url := strings.TrimRight(base, "/") + "/v1/chat/completions"
+	if v2 {
+		url = zenUpstreamPath(base, "/v1/chat/completions")
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	setZenHeaders(httpReq.Header, apiKey, ids)
+	if v2 {
+		setZenV2Headers(httpReq.Header, apiKey, ids)
+	} else {
+		setZenHeaders(httpReq.Header, apiKey, ids)
+	}
 
 	resp, err := z.Client.Do(httpReq)
 	if err != nil {
@@ -353,7 +439,36 @@ func (z *ZenClient) doChat(ctx context.Context, body []byte, apiKey string, ids 
 // failover, then translates the SSE into OpenAI chunks (stream) or folds it
 // into chat.completion JSON (non-stream). Translation happens after failover
 // so a 502 incomplete never rotates keys.
-func (z *ZenClient) chatResponses(ctx context.Context, out *ChatRequest, wantStream bool, body []byte, ids ZenRequestIDs) (*http.Response, *Account, error) {
+func (z *ZenClient) chatResponses(ctx context.Context, out *ChatRequest, wantStream bool, ids ZenRequestIDs, free bool) (*http.Response, *Account, error) {
+	model := out.Model
+
+	// Free-tier lane first, on the v2 /inference origin: the upstream only
+	// serves *-free models to the shared public credential, and only in
+	// official-agent shape. Keyed accounts stay as fallback (v1 shape).
+	if free && !z.skipAnonymous {
+		anonReq := cloneZenChatRequest(out)
+		anonShape := shapeZenFreeRequest(anonReq, false)
+		anonBody, err := chatRequestToResponses(anonReq, ids)
+		if err != nil {
+			return nil, nil, &invalidRequestError{message: "cannot convert chat request for Zen Responses: " + err.Error()}
+		}
+		if resp, acct, err := z.chatResponsesAnonymous(ctx, wantStream, anonBody, ids, model); err == nil {
+			return wrapZenToolNames(resp, anonShape), acct, nil
+		} else {
+			log.Printf("[WARN] anonymous free-tier attempt for %q failed, falling back to accounts: %v", model, err)
+		}
+	}
+
+	keyedReq := cloneZenChatRequest(out)
+	var keyedShape *zenShapedRequest
+	if free {
+		keyedShape = shapeZenFreeRequest(keyedReq, true)
+	}
+	body, err := chatRequestToResponses(keyedReq, ids)
+	if err != nil {
+		return nil, nil, &invalidRequestError{message: "cannot convert chat request for Zen Responses: " + err.Error()}
+	}
+
 	pool := z.Pool()
 	attempts := pool.EnabledCount()
 	if attempts == 0 {
@@ -364,17 +479,6 @@ func (z *ZenClient) chatResponses(ctx context.Context, out *ChatRequest, wantStr
 			Message: "no enabled zen accounts (gateway: zen)",
 		}
 	}
-
-	model := out.Model
-	// Free-tier lane first: the upstream only serves *-free models to the
-	// shared public credential. Keyed accounts stay as fallback.
-	if IsFreeModel(model) && !z.skipAnonymous {
-		if resp, acct, err := z.chatResponsesAnonymous(ctx, wantStream, body, ids, model); err == nil {
-			return resp, acct, nil
-		} else {
-			log.Printf("[WARN] anonymous free-tier attempt for %q failed, falling back to accounts: %v", model, err)
-		}
-	}
 	var lastErr error
 	var lastAcct *Account
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -383,7 +487,7 @@ func (z *ZenClient) chatResponses(ctx context.Context, out *ChatRequest, wantStr
 			break
 		}
 		lastAcct = acct
-		resp, err := z.doResponses(ctx, body, acct.APIKey, ids)
+		resp, err := z.doResponses(ctx, z.BaseURL(), body, acct.APIKey, ids, false)
 		if err == nil {
 			acct.RecordSuccess()
 			if wantStream {
@@ -391,13 +495,13 @@ func (z *ZenClient) chatResponses(ctx context.Context, out *ChatRequest, wantStr
 				if terr != nil {
 					return nil, acct, terr
 				}
-				return translated, acct, nil
+				return wrapZenToolNames(translated, keyedShape), acct, nil
 			}
 			aggregated, aerr := aggregateZenResponses(resp, model)
 			if aerr != nil {
 				return nil, acct, aerr
 			}
-			return aggregated, acct, nil
+			return wrapZenToolNames(aggregated, keyedShape), acct, nil
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, acct, err
@@ -437,7 +541,7 @@ func (z *ZenClient) chatResponses(ctx context.Context, out *ChatRequest, wantStr
 // shared public credential the free tier requires, translating the SSE the
 // same way the keyed path does.
 func (z *ZenClient) chatResponsesAnonymous(ctx context.Context, wantStream bool, body []byte, ids ZenRequestIDs, model string) (*http.Response, *Account, error) {
-	resp, err := z.doResponses(ctx, body, z.anonymousKey, ids)
+	resp, err := z.doResponses(ctx, z.AnonymousBaseURL(), body, z.anonymousKey, ids, true)
 	if err != nil {
 		return nil, z.anonAccount, err
 	}
@@ -456,13 +560,21 @@ func (z *ZenClient) chatResponsesAnonymous(ctx context.Context, wantStream bool,
 	return aggregated, z.anonAccount, nil
 }
 
-func (z *ZenClient) doResponses(ctx context.Context, body []byte, apiKey string, ids ZenRequestIDs) (*http.Response, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", z.BaseURL()+"/v1/responses", bytes.NewReader(body))
+func (z *ZenClient) doResponses(ctx context.Context, base string, body []byte, apiKey string, ids ZenRequestIDs, v2 bool) (*http.Response, error) {
+	url := strings.TrimRight(base, "/") + "/v1/responses"
+	if v2 {
+		url = zenUpstreamPath(base, "/v1/responses")
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	setZenResponsesHeaders(httpReq.Header, apiKey, ids)
+	if v2 {
+		setZenV2Headers(httpReq.Header, apiKey, ids)
+	} else {
+		setZenResponsesHeaders(httpReq.Header, apiKey, ids)
+	}
 
 	resp, err := z.Client.Do(httpReq)
 	if err != nil {
