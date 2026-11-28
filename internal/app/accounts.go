@@ -100,6 +100,9 @@ func (a *Account) RecordFailure(err error) {
 	var upstreamErr *upstreamAPIError
 	if errors.As(err, &upstreamErr) {
 		switch {
+		case upstreamErr.Code == zenFreeUsageLimitCode:
+			// Free-model quota: the key still serves paid models, so a
+			// cooldown here would take the whole account offline for hours.
 		case upstreamErr.Status == http.StatusTooManyRequests:
 			cooldown := defaultRateLimitCooldown
 			if seconds, parseErr := strconv.Atoi(upstreamErr.RetryAfter); parseErr == nil && seconds > 0 {

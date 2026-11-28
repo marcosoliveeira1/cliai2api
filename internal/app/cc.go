@@ -71,6 +71,13 @@ func (e *invalidRequestError) Error() string {
 	return e.message
 }
 
+// zenFreeUsageLimitType is the upstream error type of Zen's free-model quota;
+// zenFreeUsageLimitCode is the code it is normalized to.
+const (
+	zenFreeUsageLimitType = "FreeUsageLimitError"
+	zenFreeUsageLimitCode = "free_usage_limit"
+)
+
 type upstreamAPIError struct {
 	Status     int
 	Message    string
@@ -123,6 +130,13 @@ func normalizeUpstreamError(status int, body []byte, header http.Header) *upstre
 	typ, defaultCode := normalizedErrorTypeAndCode(status)
 	if code == "" {
 		code = defaultCode
+	}
+	// Zen's free-model quota ("Free usage limit reached") arrives as a 429
+	// with a multi-hour Retry-After. It only gates *-free models, so it must
+	// not be mistaken for an account-wide rate limit.
+	if status == http.StatusTooManyRequests &&
+		(payload.Error.Type == zenFreeUsageLimitType || payload.Type == zenFreeUsageLimitType) {
+		code = zenFreeUsageLimitCode
 	}
 
 	retryAfter := header.Get("Retry-After")

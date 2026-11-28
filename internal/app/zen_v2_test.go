@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // zenRecordingTransport answers every request in-process (no network) and
@@ -179,5 +180,27 @@ func TestChatRequestPreservesExtras(t *testing.T) {
 	}
 	if rf, _ := decoded["response_format"].(map[string]any); rf["type"] != "json_object" {
 		t.Fatalf("response_format lost: %s", out)
+	}
+}
+
+// A free-model quota 429 must not cool the keyed account down: the same key
+// still serves paid models.
+func TestZenFreeUsageLimitDoesNotCoolDownAccount(t *testing.T) {
+	const body = `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}`
+	fake := newZenFake(t, func(call int, r *http.Request) (int, map[string]string, string) {
+		return http.StatusTooManyRequests, map[string]string{"Retry-After": "16000"}, body
+	})
+	pool := poolWithKeys("zen-key-a")
+	client := NewZenClientWithPool(pool, fake.srv.URL)
+
+	_, _, err := client.Chat(context.Background(), zenChatReq("opencode/deepseek-v4.1-flash-free"))
+	if apiErr := asUpstreamErr(t, err); apiErr.Code != zenFreeUsageLimitCode {
+		t.Fatalf("code = %q, want %q", apiErr.Code, zenFreeUsageLimitCode)
+	}
+	if pool.EarliestRateLimitWait(time.Now()) > 0 {
+		t.Fatalf("account cooled down by a free-model quota 429")
+	}
+	if acct := pool.Acquire(); acct == nil {
+		t.Fatalf("account not acquirable after free-model quota 429")
 	}
 }
