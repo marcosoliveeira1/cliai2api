@@ -19,6 +19,7 @@ package app
 // credential.
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -283,6 +284,18 @@ func TestAdminAccountTestZenFailurePreservesMessageAndRetryAfter(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.Header.Get("Retry-After") != "7" {
 		t.Fatalf("Retry-After = %q, want 7", resp.Header.Get("Retry-After"))
+	}
+	// The upstream failure is reported in the body with a 200: a 401/429 on
+	// the admin API would read as an expired admin session in the WebUI.
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var body accountTestResult
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.OK || body.Status != http.StatusTooManyRequests || !strings.Contains(body.Error, "slow down") {
+		t.Fatalf("body = %+v, want status 429 with upstream message", body)
 	}
 }
 

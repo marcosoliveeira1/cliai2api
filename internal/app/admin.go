@@ -986,7 +986,13 @@ func handleAdminAccountTest(pool *AccountPool, zenPool *AccountPool, cc *CCClien
 			if isDiagErr(derr, &diagErr) && diagErr.apiErr != nil {
 				apiErr = diagErr.apiErr
 				recordUpstreamAttempt(gateway, acct.ID, apiErr.Status, string(classifyKeyTest(apiErr.Status, false)), derr)
-				copyErrorResponse(w, r, apiErr)
+				// Report the upstream failure in the body (like the cmdcode probe):
+				// echoing a 401 would read as an expired admin session and sign
+				// the WebUI out.
+				if apiErr.RetryAfter != "" {
+					w.Header().Set("Retry-After", apiErr.RetryAfter)
+				}
+				writeAdminJSON(w, 200, accountTestResult{Error: apiErr.Message, Status: apiErr.Status})
 				return
 			}
 			recordUpstreamAttempt(gateway, acct.ID, status, string(keyTestTransportError), derr)
