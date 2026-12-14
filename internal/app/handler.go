@@ -39,13 +39,21 @@ func handleChatCompletions(reg *Registry, cfg *Config, usage *UsageTracker) http
 			writeError(w, 400, "invalid_request_error", "model is required")
 			return
 		}
-		if isModelExcluded(req.Model, cfg.Excludes()) {
+		if !cfg.IsModelExposed(req.Model) {
 			writeError(w, 404, "invalid_request_error", fmt.Sprintf("model %q is not available", req.Model))
 			return
 		}
 		if len(req.Messages) == 0 {
 			writeError(w, 400, "invalid_request_error", "messages is required")
 			return
+		}
+
+		ctx := r.Context()
+		if zdr := strings.TrimSpace(r.Header.Get("X-Cmd-Zdr")); zdr != "" {
+			ctx = withCmdZdr(ctx, zdr)
+		}
+		if sid := strings.TrimSpace(r.Header.Get("X-Session-Id")); sid != "" {
+			ctx = withSessionID(ctx, sid)
 		}
 
 		gatewayName, bareID, err := SplitModel(req.Model)
@@ -64,9 +72,9 @@ func handleChatCompletions(reg *Registry, cfg *Config, usage *UsageTracker) http
 		var resp *http.Response
 		var acct *Account
 		if headerAware, ok := gateway.(HeaderAwareGateway); ok {
-			resp, acct, err = headerAware.ChatWithHeaders(r.Context(), &routed, r.Header)
+			resp, acct, err = headerAware.ChatWithHeaders(ctx, &routed, r.Header)
 		} else {
-			resp, acct, err = gateway.Chat(r.Context(), &routed)
+			resp, acct, err = gateway.Chat(ctx, &routed)
 		}
 		if err != nil {
 			var invalid *invalidRequestError
@@ -170,6 +178,10 @@ func handleStreamWithOptions(w http.ResponseWriter, resp *http.Response, model s
 	var finishing bool // finishStream is running its final flush
 
 	normalizer := newCCEventNormalizer()
+	defer func() {
+		promptTokens, completionTokens, cacheRead, cacheWrite := normalizer.Usage()
+		usage.Record(promptTokens, completionTokens, cacheRead, cacheWrite)
+	}()
 	var collectedToolCalls toolCallDeduper
 
 	emitContent := func(content string, reasoning bool) {
@@ -342,6 +354,10 @@ func handleNonStream(w http.ResponseWriter, resp *http.Response, model string, u
 	msg := Message{Role: "assistant"}
 	var toolCalls toolCallDeduper
 	normalizer := newCCEventNormalizer()
+	defer func() {
+		promptTokens, completionTokens, cacheRead, cacheWrite := normalizer.Usage()
+		usage.Record(promptTokens, completionTokens, cacheRead, cacheWrite)
+	}()
 	var textContent strings.Builder
 	var reasoningContent strings.Builder
 	var finishReason string
@@ -411,8 +427,6 @@ func handleNonStream(w http.ResponseWriter, resp *http.Response, model string, u
 	if reasoningText != "" {
 		msg.ReasoningContent = reasoningText
 	}
-	promptTokens, completionTokens, cacheRead, cacheWrite := normalizer.FinalUsage()
-	usage.Record(promptTokens, completionTokens, cacheRead, cacheWrite)
 
 	res := ChatResponse{
 		ID:      genStreamID(),
@@ -439,11 +453,10 @@ func handleNonStream(w http.ResponseWriter, resp *http.Response, model string, u
 func handleModels(cfg *Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		excludes := cfg.Excludes()
 		catalog := modelCatalogSnapshot()
 		filtered := make([]ModelInfo, 0, len(catalog))
 		for _, m := range catalog {
-			if !isModelExcluded(m.ID, excludes) {
+			if cfg.IsModelExposed(m.ID) {
 				filtered = append(filtered, m)
 			}
 		}
@@ -534,13 +547,13 @@ func resolveFinishReason(upstream string, hasToolCalls, truncated bool) string {
 
 func normalizeFinishReason(reason string) (string, error) {
 	switch strings.TrimSpace(reason) {
-	case "stop", "end", "end_turn":
+	case "stop", "end", "end_turn", "pause_turn":
 		return "stop", nil
 	case "tool-calls", "tool_calls", "tool_use", "function_call":
 		return "tool_calls", nil
 	case "max_tokens", "max_output_tokens", "length":
 		return "length", nil
-	case "content_filter":
+	case "content_filter", "content-filter", "refusal":
 		return "content_filter", nil
 	case "":
 		return "", fmt.Errorf("finish event missing finish reason")

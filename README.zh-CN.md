@@ -9,15 +9,16 @@
 
 ## 功能
 
-- OpenAI 兼容的 `POST /v1/chat/completions`（流式与非流式）与 `GET /v1/models`
-- 多 Command Code 账号轮询使用，`401`/`403`/`429`/5xx 自动故障转移，含账号级 429 冷却
+- OpenAI 兼容的 `POST /v1/chat/completions`（流式与非流式）与 `GET /v1/models`（结合配置暴露规则与全启用账号套餐交集过滤，并每 15 分钟通过 ETag/`304` 自动刷新模型目录）
+- `POST /v1/web-search` 与 `POST /v1/web-fetch` 联网工具端点，透传至 Command Code 并支持多账号轮询与故障转移
+- 多 Command Code 账号轮询使用，`401`/`403`/`429`/`5xx` 自动故障转移，含账号级 429 冷却
 - 多客户端密钥，每把密钥独立统计请求与 token 用量
-- Command Code 额度仪表盘：5 小时 / 本周 / 按月估算进度条、余额、套餐与账期，后台每 5 分钟刷新
+- Command Code 额度仪表盘：5 小时 / 本周 / 按月估算进度条、余额、套餐与账期，后台每 5 分钟刷新；每个账号带可折叠的「提升额度」跟踪器，依据官方各模型额度表估算提升模型的剩余美元额度
 - 内嵌单文件 WebUI：用量总览、账号/密钥管理、模型开放编辑器、在线设置、日志查看
 - 浏览器 OAuth 助手获取 Command Code API Key（CLI 或 WebUI），每次授权添加一个账号
 - 客户端 Bearer Token 鉴权（本 fork 中 `GET /v1/models` 特意公开，其余 API 路由仍需鉴权），WebUI 使用独立管理密码
 - 用量计数（全局、按账号、按密钥）与额度快照持久化在 `usage.json`
-- base64 `image_url` 转 Command Code 图片块；为本地 UI 客户端开启 CORS
+- 多模态图片输入：支持 base64 `image_url`、字符串形式 `image_url`、`input_image` 以及 Anthropic `image` 块，并转换为 Command Code 图片块；为本地 UI 客户端开启 CORS
 - `GET /health` 与 `GET /usage` 端点
 
 ## 快速开始
@@ -133,12 +134,14 @@ api_keys:
     key: ccgw-another-client-key
 admin_password: kR7vBn2xQm9T
 webui: true
+disable_session_identity: false
 commandcode:
   base_url: https://api.commandcode.ai
   accounts:
     - name: main
       api_key: your-command-code-api-key
       enabled: true
+      pause_below_credits: 10
     - name: backup
       api_key: another-command-code-api-key
 host: localhost
@@ -155,6 +158,7 @@ exclude_models:
 - `api_keys`：调用本网关的客户端密钥列表，每把密钥独立统计请求与 token 用量。可在 WebUI 中管理，改动即时生效并写回本文件。
 - `admin_password`：WebUI 管理 API 的密码；为空时首次启动自动生成并打印一次。
 - `webui`：设为 `false` 可完全不托管内嵌 WebUI 与管理 API。
+- `disable_session_identity`：设为 `true` 后，发往上游的生成请求与 web-tool 请求不再携带 `X-Session-Id` 和 body 里的 `threadId`。默认 `false`。据 issues #21 反馈及维护者实测，关闭后在某些线路上疑似可提升 TPS，但会带来被识别的风险；缓存命中将由上游自行决定。
 - `commandcode.accounts`：Command Code 账号列表，请求在其间轮换（见下）。旧的 `commandcode.api_key` 单 Key 写法仍然识别，加载时自动迁移为单账号列表。
 - `commandcode.base_url`：Command Code API 地址。
 - `host`：HTTP 监听地址，默认 `localhost`；对外监听设置为 `0.0.0.0`。
@@ -168,6 +172,7 @@ exclude_models:
 每次 chat 请求按轮询方式使用下一个启用的账号。账号返回 `401`、`403`、`429` 或 5xx 时自动换下一个账号重试：
 
 - `429`：按上游 `Retry-After` 冷却该账号（缺省 60 秒），冷却期内跳过；全部账号都在冷却时向客户端返回 `429 rate_limit_error` 和最早恢复时间。
+- `pause_below_credits`：账号剩余月度积分不高于该值时暂停使用（`0` 表示关闭）。该数值按套餐积分计算，不是美元，与额度进度条同一单位。暂停的账号会被跳过，积分刷新后自动恢复。所有启用账号都暂停时，客户端收到 `503 quota_paused`。
 - `400` / `422`（请求本身有问题）与客户端主动取消不重试。
 - 故障转移只发生在向客户端写出任何字节之前；流式响应一旦开始不会在另一个账号上重放。
 - 每个账号的请求 / token 计数持久化在 `usage.json`；错误信息、冷却窗口等运行时状态可在 WebUI 中查看。
@@ -194,8 +199,8 @@ http://localhost:11434/webui
 各页签：
 
 - **概览**：版本、运行时长、监听地址、用量统计、账号/密钥/模型概览、额度同步汇总（已同步 / 超限 / 低余额账号数、最近刷新时间）
-- **账号**：添加（粘贴 Key；或走 OAuth，浏览器访问不到服务器时粘贴跳转链接）、编辑名称/Key、启用/禁用、连通性测试、刷新额度、删除；展示每账号请求数、tokens、错误、冷却状态、最近错误与额度。OAuth 添加的账号按登录账号名自动命名
-- **模型**：上游模型复选框列表，勾选 = 对外提供（`/v1/models` 可见、可调用），取消勾选 = 隐藏并拒绝调用；本页即 exclude_models 的可视化编辑器，改动即时生效
+- **账号**：添加（粘贴 Key；或走 OAuth，浏览器访问不到服务器时粘贴跳转链接）、编辑名称/Key、启用/禁用、连通性测试、刷新额度、删除；展示每账号请求数、tokens、错误、冷却状态、最近错误、额度与可折叠的「该账号可用模型 (N)」徽章列表。OAuth 添加的账号按登录账号名自动命名
+- **模型**：上游模型复选框列表，展示各模型能力与套餐徽章（`Go`/`Pro`/`Max`/`Ultra`/`Extra`、`Vision`、`Thinking`、`ZDR`、`目录隐藏`），并在启用全账号套餐交集过滤时显示提示横幅与弱化标注；勾选 = 对外提供（`/v1/models` 可见、可调用），取消勾选 = 隐藏并拒绝调用；本页即 exclude_models 的可视化编辑器，改动即时生效
 - **密钥**：新建客户端 API Key、启用/禁用、复制、删除；每把密钥独立用量统计（见[客户端密钥](#客户端密钥)）
 - **设置**：`base_url`（即时生效）、`host`/`port`/`webui`（写盘后重启生效）、修改管理密码（需提供原密码，成功后踢出所有已登录管理会话）
 - **日志**：内存日志环形缓冲（最近 500 行）实时查看
@@ -209,11 +214,13 @@ http://localhost:11434/webui
 「账号」页展示每个账号的 Command Code 额度，使用同一个 API Key 读取未公开的 `/alpha/*` 接口（`whoami`、`billing/credits`、`billing/subscriptions`、`usage/summary`）：
 
 - **5 小时**、**本周**进度条直接来自上游 `windowLimits`；已用 ≥50% 显示黄色、≥75% 深黄、≥90% 红色。
-- **月度**为推算值：接口没有月度窗口对象，上限来自社区 CLI 的套餐映射（`individual-pro` → 30、`individual-pro-v1` → 80 等），已用 = 上限 − 剩余月度额度，界面上标注"按套餐估算"；未知套餐仅显示余额。
-- 余额（月度剩余 / 充值 / 免费）、套餐名称与状态、账期结束时间、账期用量统计。
+- **月度**为推算值：接口没有月度窗口对象，上限取实际观察到的额度（剩余月度额度 + 账期已用额度）。Command Code 的积分窗口和月度额度按模型换算，因此这里跟随当前使用的模型，而不是写死的美元上限。账期用量接口不可用时，退回社区 CLI 的套餐映射（`individual-pro` → 30、`individual-pro-v1` → 80 等）。
+- 余额（月度剩余 / 充值 / 免费）、套餐名称与状态、账期结束时间、账期用量统计。进度条与余额一律按接口返回的「积分」显示，不会写成美元。
+- Command Code 按套餐发放积分池，并按模型换算。GOAT 使用 DeepSeek V4.1 Flash 时积分池为 70：5 小时窗口 14、本周窗口 35、月度额度 70，正好是官方宣传的 $20 / $50 / $100 的 0.7 倍。也就是说 35 积分/周约等于 $50 的 DeepSeek V4.1 Flash 原价用量；进度条到 100% 就是套餐真实窗口上限，不是更小的美元上限。其它套餐与模型各自上报自己的上限，这里不做硬编码。
 - 账号页提供单账号「刷新额度」与「刷新全部额度」按钮（后者立即返回，后台刷新）。
+- 每张卡片带可折叠的**提升额度**跟踪器。Command Code 按模型公布月度额度（官方「提升用量」活动），但都从同一个积分池扣费，因此不同模型的「每积分对应多少美元」并不相同。表格列出每个提升模型的官方额度、相对积分池的倍率，以及按账号剩余积分换算的剩余美元额度；摘要行还给出 5 小时 / 本周窗口的估算。额度表从 [commandcode-catalog](https://github.com/peach0x33a/commandcode-catalog) 同步到 `internal/app/allowances.json`（用 `go generate ./internal/app` 刷新）并内嵌进二进制，不联网、无需配置。这些美元数字都是**估算**（标 `est`），积分数字仍然权威；Provider、Ultra、Max 等没有公开逐模型额度表的套餐不显示该跟踪器。
 
-额度会在启动后不久自动刷新一次，之后每 5 分钟刷新一次，快照缓存在 `usage.json` 中，重启后仍然保留。查询失败时保留上一次成功的数据，只更新错误与查询时间。接口路径取自
+额度会在启动后不久自动刷新一次，之后每 5 分钟刷新一次，快照缓存在 `usage.json` 中，重启后仍然保留。被禁用的账号（`enabled: false`）不参与定时刷新，但其最后一次成功的快照会保留，手动刷新接口对它们照常生效。查询失败时保留上一次成功的数据，只更新错误与查询时间。接口路径取自
 [commandcode-usage](https://github.com/MAXeaglet/commandcode-usage)，属未公开接口，解析层兼容字段漂移（camelCase / snake_case、秒 / 毫秒 / ISO 时间、顶层或 `data` 嵌套）。
 
 ### 管理 API
@@ -224,7 +231,7 @@ UI 通过 `/admin/api/*` 访问管理接口，鉴权方式为 `Authorization: Be
 GET    /admin/api/overview
 GET    /admin/api/accounts
 POST   /admin/api/accounts             {"name": "...", "api_key": "..."}
-PATCH  /admin/api/accounts/{id}        {"enabled": true} 或 {"name": "..."}
+PATCH  /admin/api/accounts/{id}        {"enabled": true}、{"name": "..."} 或 {"pause_below_credits": 10}
 DELETE /admin/api/accounts/{id}
 POST   /admin/api/accounts/{id}/test
 POST   /admin/api/accounts/{id}/quota/refresh
@@ -245,7 +252,7 @@ GET    /admin/api/oauth/status
 POST   /admin/api/oauth/cancel
 ```
 
-`GET /admin/api/accounts` 每个账号带嵌套 `quota` 对象；`GET /admin/api/overview` 带 `quotas` 汇总（`synced`、`exceeded`、`low_balance`、`last_checked_at`）。
+`GET /admin/api/accounts` 每个账号带嵌套 `quota` 对象、`boosted` 对象（`plan`、`pool_credits`、`standard_usd`、`standard_models`、`models[]`：`allowance_usd` / `factor` / `remaining_usd` / `five_hour_usd` / `weekly_usd`，以及额度表来源与抓取日期）和按账号套餐/积分计算的 `available_models` / `available_model_count`；`GET /admin/api/models` 为每个模型返回元数据（`category`、`minimum_plan`、`max_output_tokens`、`vision`、`thinking`、`zdr`、`hidden`、`in_plan_intersection`）以及顶层 `plan_intersection_active`、`plan_intersection_count`；`GET /admin/api/overview` 带 `quotas` 汇总（`synced`、`exceeded`、`low_balance`、`last_checked_at`）。
 
 ## HTTP API
 
@@ -281,7 +288,26 @@ POST   /admin/api/oauth/cancel
 
 ### `GET /v1/models`
 
-无需鉴权（本 fork 的行为——上游需要客户端 Bearer Token）。返回应用 `exclude_models` 过滤后的模型列表，被排除的模型不会出现。上游提供时，每个条目附带 `context_window` 字段（上下文窗口大小）。
+无需鉴权（本 fork 的行为——上游需要客户端 Bearer Token）。返回带网关前缀（`cmdcode/…`、`opencode/…`）的统一非隐藏模型目录：应用 `exclude_models`/`expose_models` 规则，并与所有已启用账号的套餐/积分可用模型取交集（若尚无启用账号同步到额度/套餐信息，则 fail-open 不过滤）。后台每 15 分钟通过条件请求（`If-None-Match` / `304`）自动刷新目录。上游提供时，每个条目附带 `context_window` 及能力元数据。
+
+### `POST /v1/web-search`
+
+需客户端 Bearer Token 鉴权。将网页搜索请求转发到 Command Code `/v1/web-search`，支持多账号轮询、故障转移以及 `X-Cmd-Zdr`、`X-Session-Id` 请求头透传。
+
+请求体字段：
+
+- `query`（必填，非空字符串）
+- `numResults`（可选整数，`1`–`10`）
+- `allowedDomains`、`blockedDomains`（可选字符串数组）
+
+### `POST /v1/web-fetch`
+
+需客户端 Bearer Token 鉴权。将网页抓取请求转发到 Command Code `/v1/web-fetch`，支持多账号轮询、故障转移以及 `X-Cmd-Zdr`、`X-Session-Id` 请求头透传。
+
+请求体字段：
+
+- `url`（必填，非空字符串）
+- `format`（可选：`"markdown"`、`"text"` 或 `"html"`）
 
 ### `POST /v1/chat/completions`
 
@@ -297,7 +323,20 @@ deepseek-ai/deepseek-v4-flash       ✗ provider 前缀错误
 
 **支持的请求形式**：纯文本消息、多模态 content 数组、`stream: true` 的 SSE 流式响应、`stream: false` 的 JSON 响应。
 
-**图片**：多模态 `image_url` 必须使用 `data:image/...;base64,...` 形式；远程 HTTP(S) 图片地址返回 `400 invalid_request_error`，服务不会主动下载远程图片。
+**思考等级**：`reasoning_effort` 会转发为 Command Code 的 `params.reasoning_effort`。可取值：`off`、`low`、`medium`、`high`、`xhigh`、`max`；`none` 映射为 `off`，`minimal` 映射为 `low`。省略该字段时沿用上游模型/服务商的默认等级。不支持的值返回 `400 invalid_request_error`。每个聊天请求会记录一行 `[CHAT] model=... reasoning_effort=...` 日志；别名会同时显示转发值和原始写法。
+
+**采样与工具选择**：`temperature`（范围 `[0, 2]`，包含 `0`）在传入时会转发为 `params.temperature`，未传时省略，越界值返回 `400 invalid_request_error`。`tool_choice` 支持 `"auto"`、`"required"`、`"none"`（清空转发的工具列表）以及 `{"type":"function","function":{"name":"..."}}`（仅转发指定名称的工具）；未定义工具名或不支持的值返回 `400 invalid_request_error`。
+
+**会话粘滞与提示词缓存**：每个对话会派生一个稳定的 RFC 4122 UUID，同步写入上游请求头 `x-session-id` 与请求体 `threadId`，使同一多轮对话保持粘滞并提升 Prompt Cache 命中率，同时避免并发对话互相串台。优先级：`X-Session-Id` 请求头 → `prompt_cache_key` 请求体字段 → `(model, system, 首条 user 消息)` 确定性哈希。配置多账号时，同一会话会优先路由到同一个上游账号，仅在限流或报错时自动切换下一个健康账号。
+
+**图片**：网关接受多种图片形态，并转换为 Command Code 图片块：
+
+- `{"type":"image_url","image_url":{"url":"data:image/...;base64,..."}}` —— 标准 OpenAI
+- `{"type":"image_url","image_url":"data:image/...;base64,..."}` —— 字符串形式
+- `{"type":"input_image","image_url":"data:image/...;base64,..."}`
+- `{"type":"image","source":{"type":"base64","media_type":"...","data":"..."}}` —— Anthropic 风格
+
+图片数据必须是内联 base64（`data:image/...;base64,...`）。远程 HTTP(S) 图片地址及其它 URL scheme 返回 `400 invalid_request_error`，服务不会主动下载远程图片。
 
 上游 `inputTokenDetails.cacheReadTokens` 在响应中对应 `usage.prompt_tokens_details.cached_tokens`。`cacheWriteTokens` 可在 `/usage` 查看，但不出现在 Chat Completions 响应中——OpenAI 的标准 usage 结构没有 cache-write 字段。
 

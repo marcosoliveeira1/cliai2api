@@ -35,7 +35,7 @@ const zenAnonymousKey = "public"
 // anonymousAccount stands in for the default credential in logs and usage
 // counters. It is never a member of any pool. A client with an overridden
 // anonymous key builds its own labelled account instead (see SetAnonymousKey).
-var anonymousAccount = newAccount("anonymous(free-tier)", zenAnonymousKey, true)
+var anonymousAccount = newAccount("anonymous(free-tier)", zenAnonymousKey, true, 0)
 
 // ZenClient sends requests to the OpenCode Zen upstream, rotating across the
 // accounts in its pool and failing over on account-scoped errors. It mirrors
@@ -126,7 +126,7 @@ func (z *ZenClient) SetAnonymousKey(key string) {
 		return
 	}
 	z.anonymousKey = key
-	z.anonAccount = newAccount("anonymous(free-tier)", key, true)
+	z.anonAccount = newAccount("anonymous(free-tier)", key, true, 0)
 }
 
 // SkipAnonymousLane disables the free-tier anonymous lane so *-free models

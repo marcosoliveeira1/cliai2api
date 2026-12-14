@@ -14,6 +14,12 @@ type AccountConfig struct {
 	Name    string `yaml:"name"`
 	APIKey  string `yaml:"api_key"`
 	Enabled *bool  `yaml:"enabled,omitempty"` // nil means enabled
+	// PauseBelowCredits parks this account while its remaining monthly
+	// balance is at or below this USD amount. Zero disables the guard.
+	PauseBelowCredits float64 `yaml:"pause_below_credits,omitempty"`
+	// ZDR overrides the global ZDR setting for this account ("inherit", "on", "off").
+	// Empty means "inherit".
+	ZDR string `yaml:"zdr,omitempty"`
 }
 
 func (a AccountConfig) IsEnabled() bool {
@@ -46,6 +52,9 @@ type GatewayConfig struct {
 	APIKey   string          `yaml:"api_key,omitempty"`
 	BaseURL  string          `yaml:"base_url,omitempty"`
 	Accounts []AccountConfig `yaml:"accounts,omitempty"`
+	// ZDR is the global Command Code zero-data-retention mode (cmdcode only):
+	// "" (off), "on", or "passthrough".
+	ZDR string `yaml:"zdr,omitempty"`
 	// AnonymousKey overrides the free-tier credential for the zen gateway
 	// (the opencode CLI's embedded value, which the upstream rotates). The
 	// ZEN_ANONYMOUS_KEY env var takes precedence over this field. Empty keeps
@@ -74,6 +83,44 @@ func (k ClientKeyConfig) IsEnabled() bool {
 	return k.Enabled == nil || *k.Enabled
 }
 
+const (
+	NewModelsExpose = "expose"
+	NewModelsHide   = "hide"
+)
+
+const (
+	ZDRInherit     = "inherit"
+	ZDROn          = "on"
+	ZDROff         = "off"
+	ZDRPassthrough = "passthrough"
+)
+
+func normalizeZDRMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", ZDRInherit:
+		return ZDRInherit, true
+	case ZDROn:
+		return ZDROn, true
+	case ZDROff:
+		return ZDROff, true
+	default:
+		return "", false
+	}
+}
+
+func normalizeGlobalZDRMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", ZDROff, "false":
+		return ZDROff, true
+	case ZDROn, "true":
+		return ZDROn, true
+	case ZDRPassthrough:
+		return ZDRPassthrough, true
+	default:
+		return "", false
+	}
+}
+
 type Config struct {
 	APIKey string `yaml:"api_key,omitempty"`
 	// APIKeys is the list of local client keys. The legacy single api_key
@@ -96,6 +143,7 @@ type Config struct {
 		// new writes always use Gateways.
 		APIKey   string          `yaml:"api_key,omitempty"`
 		BaseURL  string          `yaml:"base_url,omitempty"`
+		ZDR      string          `yaml:"zdr,omitempty"`
 		Accounts []AccountConfig `yaml:"accounts,omitempty"`
 	} `yaml:"commandcode,omitempty"`
 
@@ -104,13 +152,18 @@ type Config struct {
 	// read for legacy migration.
 	Gateways map[string]*GatewayConfig `yaml:"gateways,omitempty"`
 
-	ExcludeModels  []string `yaml:"exclude_models"`
-	Debug          bool     `yaml:"-"` // runtime flag, not persisted
-	migratedLegacy bool     `yaml:"-"`
+	ExcludeModels    []string `yaml:"exclude_models"`
+	ExposeModels     []string `yaml:"expose_models,omitempty"`
+	NewModelsDefault string   `yaml:"new_models_default,omitempty"`
+	// DisableSessionIdentity stops sending x-session-id and body.threadId to
+	// the upstream. Default false keeps the sticky conversation identity.
+	DisableSessionIdentity bool `yaml:"disable_session_identity,omitempty"`
+	Debug                  bool `yaml:"-"` // runtime flag, not persisted
+	migratedLegacy         bool `yaml:"-"`
 
 	// mu guards the fields that the admin API mutates while request handlers
-	// read them (ExcludeModels, CommandCode/Gateways base URLs,
-	// AdminPassword).
+	// read them (ExcludeModels, ExposeModels, NewModelsDefault,
+	// DisableSessionIdentity, CommandCode/Gateways base URLs, AdminPassword).
 	mu sync.RWMutex
 }
 
@@ -139,7 +192,7 @@ func migrateSectionAPIKeys(gc *GatewayConfig) {
 // (AccountPool.SyncToConfig writes the legacy list until T8). It returns
 // true when a migration happened.
 func (c *Config) promoteLegacyLocked() bool {
-	if len(c.CommandCode.Accounts) == 0 && c.CommandCode.BaseURL == "" && c.CommandCode.APIKey == "" {
+	if len(c.CommandCode.Accounts) == 0 && c.CommandCode.BaseURL == "" && c.CommandCode.APIKey == "" && c.CommandCode.ZDR == "" {
 		return false
 	}
 	if c.Gateways == nil {
@@ -159,11 +212,13 @@ func (c *Config) promoteLegacyLocked() bool {
 	if len(gc.Accounts) == 0 && gc.APIKey == "" {
 		gc.APIKey = c.CommandCode.APIKey
 	}
-	c.CommandCode = struct {
-		APIKey   string          `yaml:"api_key,omitempty"`
-		BaseURL  string          `yaml:"base_url,omitempty"`
-		Accounts []AccountConfig `yaml:"accounts,omitempty"`
-	}{}
+	if gc.ZDR == "" {
+		gc.ZDR = c.CommandCode.ZDR
+	}
+	c.CommandCode.APIKey = ""
+	c.CommandCode.BaseURL = ""
+	c.CommandCode.ZDR = ""
+	c.CommandCode.Accounts = nil
 	return true
 }
 
@@ -173,14 +228,14 @@ func (c *Config) promoteLegacyLocked() bool {
 // marshal in saveConfig so the file carries gateways only. Callers must
 // hold c.mu.
 func (c *Config) mirrorCmdcodeLocked() {
-	c.CommandCode = struct {
-		APIKey   string          `yaml:"api_key,omitempty"`
-		BaseURL  string          `yaml:"base_url,omitempty"`
-		Accounts []AccountConfig `yaml:"accounts,omitempty"`
-	}{}
+	c.CommandCode.APIKey = ""
+	c.CommandCode.BaseURL = ""
+	c.CommandCode.ZDR = ""
+	c.CommandCode.Accounts = nil
 	if gc := c.Gateways[GatewayCmdcode]; gc != nil {
 		c.CommandCode.BaseURL = gc.BaseURL
 		c.CommandCode.Accounts = gc.Accounts
+		c.CommandCode.ZDR = gc.ZDR
 	}
 }
 
@@ -198,6 +253,128 @@ func (c *Config) SetExcludes(list []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ExcludeModels = list
+}
+
+func (c *Config) Exposed() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ExposeModels
+}
+
+func (c *Config) SetExposed(list []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ExposeModels = list
+}
+
+func (c *Config) NewModelsPolicy() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.NewModelsDefault == NewModelsHide {
+		return NewModelsHide
+	}
+	return NewModelsExpose
+}
+
+func (c *Config) SetNewModelsDefault(policy string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if policy == NewModelsHide {
+		c.NewModelsDefault = NewModelsHide
+	} else {
+		c.NewModelsDefault = NewModelsExpose
+	}
+}
+
+// SessionIdentityDisabled reports whether upstream requests should omit
+// x-session-id and body.threadId.
+func (c *Config) SessionIdentityDisabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.DisableSessionIdentity
+}
+
+func (c *Config) SetSessionIdentityDisabled(disabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.DisableSessionIdentity = disabled
+}
+
+func (c *Config) IsModelExposed(model string) bool {
+	c.mu.RLock()
+	policy := c.NewModelsDefault
+	excludes := c.ExcludeModels
+	exposed := c.ExposeModels
+	c.mu.RUnlock()
+	if policy == NewModelsHide {
+		return isModelIncluded(model, exposed)
+	}
+	return !isModelExcluded(model, excludes)
+}
+
+// SwitchNewModelsPolicy transitions between "expose" and "hide" while
+// snapshotting the current catalog visibility so existing models keep their
+// exact exposure state.
+func (c *Config) SwitchNewModelsPolicy(target string, catalog []ModelInfo) {
+	if target != NewModelsHide {
+		target = NewModelsExpose
+	}
+	if c.NewModelsPolicy() == target {
+		return
+	}
+	known := make(map[string]bool, len(catalog))
+	for _, m := range catalog {
+		known[m.ID] = true
+	}
+	if target == NewModelsHide {
+		nextExposed := make([]string, 0, len(catalog))
+		seen := make(map[string]bool, len(catalog))
+		for _, m := range catalog {
+			if c.IsModelExposed(m.ID) && !seen[m.ID] {
+				nextExposed = append(nextExposed, m.ID)
+				seen[m.ID] = true
+			}
+		}
+		for _, e := range c.Exposed() {
+			if !known[e] && !seen[e] {
+				nextExposed = append(nextExposed, e)
+				seen[e] = true
+			}
+		}
+		c.mu.Lock()
+		c.ExposeModels = nextExposed
+		c.NewModelsDefault = NewModelsHide
+		c.mu.Unlock()
+		return
+	}
+	nextExcludes := make([]string, 0, len(catalog))
+	seen := make(map[string]bool, len(catalog))
+	for _, m := range catalog {
+		if !c.IsModelExposed(m.ID) && !seen[m.ID] {
+			nextExcludes = append(nextExcludes, m.ID)
+			seen[m.ID] = true
+		}
+	}
+	for _, e := range c.Excludes() {
+		if known[e] || seen[e] {
+			continue
+		}
+		matchesCatalog := false
+		for id := range known {
+			if isModelExcluded(id, []string{e}) {
+				matchesCatalog = true
+				break
+			}
+		}
+		if !matchesCatalog {
+			nextExcludes = append(nextExcludes, e)
+			seen[e] = true
+		}
+	}
+	c.mu.Lock()
+	c.ExcludeModels = nextExcludes
+	c.NewModelsDefault = NewModelsExpose
+	c.mu.Unlock()
 }
 
 // GatewayBaseURL returns the base URL of the named gateway ("cmdcode",
@@ -275,6 +452,42 @@ func (c *Config) UpstreamBaseURL() string { return c.GatewayBaseURL(GatewayCmdco
 
 // SetUpstreamBaseURL sets the cmdcode gateway base URL (legacy accessor).
 func (c *Config) SetUpstreamBaseURL(url string) { c.SetGatewayBaseURL(GatewayCmdcode, url) }
+
+func (c *Config) ZDRMode() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if gc := c.Gateways[GatewayCmdcode]; gc != nil {
+		if mode, ok := normalizeGlobalZDRMode(gc.ZDR); ok {
+			return mode
+		}
+	}
+	if mode, ok := normalizeGlobalZDRMode(c.CommandCode.ZDR); ok {
+		return mode
+	}
+	return ZDROff
+}
+
+func (c *Config) SetZDRMode(mode string) {
+	norm, ok := normalizeGlobalZDRMode(mode)
+	if !ok {
+		norm = ZDROff
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if norm == ZDROff {
+		norm = ""
+	}
+	c.CommandCode.ZDR = norm
+	if c.Gateways == nil {
+		c.Gateways = map[string]*GatewayConfig{}
+	}
+	gc := c.Gateways[GatewayCmdcode]
+	if gc == nil {
+		gc = &GatewayConfig{}
+		c.Gateways[GatewayCmdcode] = gc
+	}
+	gc.ZDR = norm
+}
 
 func (c *Config) adminPassword() string {
 	c.mu.RLock()
@@ -397,11 +610,10 @@ func saveConfig(path string, cfg *Config) error {
 	// Persist gateways only: zero the in-memory legacy mirror (used by the
 	// pre-T8 callers) for the marshal, then rebuild it from gateways so
 	// live readers keep working after the save.
-	cfg.CommandCode = struct {
-		APIKey   string          `yaml:"api_key,omitempty"`
-		BaseURL  string          `yaml:"base_url,omitempty"`
-		Accounts []AccountConfig `yaml:"accounts,omitempty"`
-	}{}
+	cfg.CommandCode.APIKey = ""
+	cfg.CommandCode.BaseURL = ""
+	cfg.CommandCode.ZDR = ""
+	cfg.CommandCode.Accounts = nil
 	data, err := yaml.Marshal(cfg)
 	cfg.mirrorCmdcodeLocked()
 	cfg.mu.Unlock()

@@ -489,6 +489,28 @@
         <span class="cap" data-i18n="set.baseUrl">Base URL (applies immediately)</span>
         <input type="text" id="set-baseurl" class="mono">
       </label>
+      <label class="field"><span class="cap" data-i18n="set.zdr">Zero Data Retention (ZDR)</span>
+        <select id="set-zdr">
+          <option value="off" data-i18n="set.zdrOff">Off</option>
+          <option value="on" data-i18n="set.zdrOn">On</option>
+          <option value="passthrough" data-i18n="set.zdrPassthrough">Passthrough</option>
+        </select>
+        <span class="hint" data-i18n="set.zdrHint">Controls X-Cmd-Zdr for accounts set to Follow global: Off omits it, On sends 1, and Passthrough forwards the client's X-Cmd-Zdr header.</span>
+      </label>
+      <label class="field"><span class="cap" data-i18n="set.sessionIdentity">Disable session identity</span>
+        <select id="set-session-identity">
+          <option value="false" data-i18n="set.sessionIdentityOff">Off</option>
+          <option value="true" data-i18n="set.sessionIdentityOn">On</option>
+        </select>
+        <span class="hint" data-i18n="set.sessionIdentityHint">When enabled, requests no longer send X-Session-Id or threadId. This may improve TPS but may also make requests easier to identify; cache hits are decided by the upstream.</span>
+      </label>
+      <label class="field"><span class="cap" data-i18n="set.newModelsDefault">Default for new models</span>
+        <select id="set-new-models">
+          <option value="expose" data-i18n="set.newModelsExpose">Expose</option>
+          <option value="hide" data-i18n="set.newModelsHide">Hide</option>
+        </select>
+        <span class="hint" data-i18n="set.newModelsHint">Controls whether newly discovered upstream models are exposed or hidden by default. Existing models keep their current state.</span>
+      </label>
     </div>
     <div class="panel">
       <h3 data-i18n="set.service">Service</h3>
@@ -848,6 +870,19 @@ const I18N = {
     "set.service": "Service",
     "set.host": "Host (restart required)",
     "set.port": "Port (restart required)",
+    "set.zdr": "Zero Data Retention (ZDR)",
+    "set.zdrOn": "On",
+    "set.zdrOff": "Off",
+    "set.zdrPassthrough": "Passthrough",
+    "set.zdrHint": "Controls X-Cmd-Zdr for accounts set to Follow global: Off omits it, On sends 1, and Passthrough forwards the client's X-Cmd-Zdr header.",
+    "set.sessionIdentity": "Disable session identity",
+    "set.sessionIdentityOff": "Off",
+    "set.sessionIdentityOn": "On",
+    "set.sessionIdentityHint": "When enabled, requests no longer send X-Session-Id or threadId. This may improve TPS but may also make requests easier to identify; cache hits are decided by the upstream.",
+    "set.newModelsDefault": "Default for new models",
+    "set.newModelsExpose": "Expose",
+    "set.newModelsHide": "Hide",
+    "set.newModelsHint": "Controls whether newly discovered upstream models are exposed or hidden by default. Existing models keep their current state.",
     "set.webui": "WebUI (restart required)",
     "set.currentPassword": "Current admin password",
     "set.newPassword": "New admin password (min 8 characters)",
@@ -1102,6 +1137,19 @@ const I18N = {
     "set.service": "服务",
     "set.host": "Host（需重启）",
     "set.port": "Port（需重启）",
+    "set.zdr": "零数据保留（ZDR）",
+    "set.zdrOn": "开启",
+    "set.zdrOff": "关闭",
+    "set.zdrPassthrough": "透传",
+    "set.zdrHint": "控制「跟随全局」账号的 X-Cmd-Zdr：关闭不发送，开启发送 1，透传则转发客户端的 X-Cmd-Zdr 头。",
+    "set.sessionIdentity": "禁用会话标识",
+    "set.sessionIdentityOff": "关闭",
+    "set.sessionIdentityOn": "开启",
+    "set.sessionIdentityHint": "开启后请求不再发送 X-Session-Id 或 threadId。可能提升 TPS，但也可能使请求更易被识别；缓存命中由上游决定。",
+    "set.newModelsDefault": "新增模型默认行为",
+    "set.newModelsExpose": "开放",
+    "set.newModelsHide": "隐藏",
+    "set.newModelsHint": "上游新增模型时默认开放调用或保持隐藏；切换不会改变已有模型的当前状态。",
     "set.webui": "WebUI（需重启）",
     "set.currentPassword": "当前管理密码",
     "set.newPassword": "新管理密码（至少 8 位）",
@@ -2262,6 +2310,9 @@ async function loadSettings() {
     $("#set-host").value = s.host || "";
     $("#set-port").value = s.port || "";
     $("#set-webui").value = s.webui ? "true" : "false";
+    $("#set-zdr").value = s.zdr || "off";
+    $("#set-session-identity").value = s.disable_session_identity ? "true" : "false";
+    $("#set-new-models").value = s.new_models_default === "hide" ? "hide" : "expose";
     $("#set-password").value = "";
     $("#set-password-old").value = "";
   } catch (e) { /* 401 already handled */ }
@@ -2284,6 +2335,9 @@ async function saveSettings() {
     host: $("#set-host").value.trim(),
     port: parseInt($("#set-port").value, 10) || 0,
     webui: $("#set-webui").value === "true",
+    zdr: $("#set-zdr").value,
+    disable_session_identity: $("#set-session-identity").value === "true",
+    new_models_default: $("#set-new-models").value,
   };
   try {
     const r = await api("/admin/api/settings", { method: "PUT", body });

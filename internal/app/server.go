@@ -20,13 +20,14 @@ import (
 
 var serverStartedAt = time.Now()
 
-// ctxKeyClientKeyID identifies the authenticated client key in request
-// contexts.
+// ctxKey identifies private context keys in request contexts.
 type ctxKey int
 
 const (
 	ctxKeyClientKeyID ctxKey = iota
 	ctxKeyClientKeyName
+	ctxKeyCmdZdr
+	ctxKeySessionID
 )
 
 // clientKeyID returns the authenticated client key ID stored by
@@ -41,6 +42,34 @@ func clientKeyIDFrom(ctx context.Context) string {
 func clientKeyNameFrom(ctx context.Context) string {
 	name, _ := ctx.Value(ctxKeyClientKeyName).(string)
 	return name
+}
+
+// withCmdZdr returns a context with the X-Cmd-Zdr header value attached.
+func withCmdZdr(ctx context.Context, val string) context.Context {
+	return context.WithValue(ctx, ctxKeyCmdZdr, val)
+}
+
+// cmdZdrFrom returns the X-Cmd-Zdr header value stored in ctx, or "".
+func cmdZdrFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	val, _ := ctx.Value(ctxKeyCmdZdr).(string)
+	return val
+}
+
+// withSessionID returns a context with the client's X-Session-Id header value attached.
+func withSessionID(ctx context.Context, val string) context.Context {
+	return context.WithValue(ctx, ctxKeySessionID, val)
+}
+
+// sessionIDFrom returns the X-Session-Id header value stored in ctx, or "".
+func sessionIDFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	val, _ := ctx.Value(ctxKeySessionID).(string)
+	return val
 }
 
 func authMiddleware(cfg *Config, keys *ClientKeyPool) func(http.Handler) http.Handler {
@@ -155,7 +184,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Cmd-Zdr, X-Session-Id")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(204)
 			return
@@ -201,6 +230,9 @@ func runServer(reg *Registry, cfg *Config, usage *UsageTracker, ring *logRing) e
 	}
 	keys := NewClientKeyPool(cfg.APIKeys)
 	quotas := NewQuotaService(cc, pool, usage)
+	cc.Quota = quotas
+	// Honor persisted credit floors before the first request can be routed.
+	quotas.ApplyCached()
 
 	mux := http.NewServeMux()
 
@@ -209,8 +241,10 @@ func runServer(reg *Registry, cfg *Config, usage *UsageTracker, ring *logRing) e
 		fmt.Fprint(w, `{"status":"ok"}`)
 	})
 	mux.HandleFunc("/v1/chat/completions", handleChatCompletions(reg, cfg, usage))
-	mux.HandleFunc("/v1/models", handleModels(cfg))
+	mux.HandleFunc("/v1/models", handleModelsWithPool(cfg, pool, quotas))
 	mux.HandleFunc("/v1/systemone", handleSystemOne(cc, usage))
+	mux.HandleFunc("POST /v1/web-search", handleWebSearch(cc))
+	mux.HandleFunc("POST /v1/web-fetch", handleWebFetch(cc))
 	mux.HandleFunc("/usage", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(usage.Snapshot())
@@ -267,10 +301,10 @@ func runServer(reg *Registry, cfg *Config, usage *UsageTracker, ring *logRing) e
 
 	log.Printf("cmdcode2api listening on http://%s", addr)
 	log.Printf("client keys: %d configured, %d enabled", keys.Len(), keys.EnabledCount())
-	loadedModels := len(availableModels())
+	loadedModels := len(modelCatalogSnapshot())
 	availableCount := 0
 	for _, model := range modelCatalogSnapshot() {
-		if !isModelExcluded(model.ID, cfg.Excludes()) {
+		if !model.Hidden && cfg.IsModelExposed(model.ID) {
 			availableCount++
 		}
 	}

@@ -19,10 +19,20 @@ type ChatRequest struct {
 	// replacement and is what current clients actually send, so both are read
 	// and MaxCompletionTokens wins. Accepting only max_tokens silently dropped
 	// the caller's budget and cut tool arguments off at the default.
-	MaxTokens           int            `json:"max_tokens,omitempty"`
-	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
-	Tools               []Tool         `json:"tools,omitempty"`
-	StreamOptions       *StreamOptions `json:"stream_options,omitempty"`
+	MaxTokens           int             `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
+	Tools               []Tool          `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage `json:"tool_choice,omitempty"`
+	Temperature         *float64        `json:"temperature,omitempty"`
+	N                   *int            `json:"n,omitempty"`
+	StreamOptions       *StreamOptions  `json:"stream_options,omitempty"`
+	// ReasoningEffort is the OpenAI thinking level. It is forwarded to
+	// Command Code as params.reasoning_effort. Empty means the caller did not
+	// choose a level, so the upstream model/provider default applies.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// PromptCacheKey is the optional OpenAI cache-routing key. When provided,
+	// it pins the upstream x-session-id / threadId for sticky prompt caching.
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
 
 	// Extras holds every request field this gateway does not model, preserved
 	// verbatim across the decode/marshal cycle. Without it, sampling and
@@ -35,7 +45,8 @@ type ChatRequest struct {
 // Everything else is kept in Extras.
 var chatRequestKnownKeys = []string{
 	"model", "messages", "stream", "max_tokens", "max_completion_tokens",
-	"tools", "stream_options",
+	"tools", "tool_choice", "temperature", "n", "stream_options",
+	"reasoning_effort", "prompt_cache_key",
 }
 
 // UnmarshalJSON decodes the modelled fields and preserves the rest in Extras.
@@ -194,6 +205,106 @@ type ImageURL struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// rawContentPart is the wire shape of one content part as sent by clients. Its
+// accessors normalize the image variants clients actually use.
+type rawContentPart struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text"`
+	ImageURL json.RawMessage `json:"image_url"`
+	Source   json.RawMessage `json:"source"`
+}
+
+// UnmarshalJSON accepts every image shape common OpenAI-compatible clients
+// emit and normalizes it to the canonical
+// {"type":"image_url","image_url":{"url":...}} form so the conversion layer
+// only ever sees one representation. It also accepts the Anthropic
+// {"type":"image","source":{...}} block. Unknown types are kept verbatim so
+// contentToCC can reject them with a precise message.
+func (p *ContentPart) UnmarshalJSON(data []byte) error {
+	var raw rawContentPart
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	p.Type = raw.Type
+	p.Text = raw.Text
+	if raw.Type == "text" {
+		return nil
+	}
+
+	switch raw.Type {
+	case "image_url", "input_image":
+		imageURL, detail, err := raw.imageURL()
+		if err != nil {
+			return err
+		}
+		p.Type = "image_url"
+		p.ImageURL = &ImageURL{URL: imageURL, Detail: detail}
+	case "image":
+		// Anthropic-style block. Fall back to a plain image_url if a client
+		// sends {"type":"image","image_url":...} instead of a source object.
+		if imageURL, err := raw.anthropicSource(); err != nil {
+			return err
+		} else if imageURL != "" {
+			p.Type = "image_url"
+			p.ImageURL = &ImageURL{URL: imageURL}
+			return nil
+		}
+		imageURL, detail, err := raw.imageURL()
+		if err != nil {
+			return err
+		}
+		p.Type = "image_url"
+		p.ImageURL = &ImageURL{URL: imageURL, Detail: detail}
+	}
+	return nil
+}
+
+// imageURL accepts both the standard object form {"url":...,"detail":...} and
+// the bare string form "data:...".
+func (r rawContentPart) imageURL() (url, detail string, err error) {
+	if len(r.ImageURL) == 0 || string(r.ImageURL) == "null" {
+		return "", "", nil
+	}
+	var asString string
+	if err := json.Unmarshal(r.ImageURL, &asString); err == nil {
+		return asString, "", nil
+	}
+	var obj ImageURL
+	if err := json.Unmarshal(r.ImageURL, &obj); err != nil {
+		return "", "", fmt.Errorf("image_url must be a string or an object with a url")
+	}
+	return obj.URL, obj.Detail, nil
+}
+
+// anthropicSource converts {"type":"base64","media_type":...,"data":...} (or a
+// url source) into a data URL the rest of the pipeline understands. It returns
+// an empty string when no source is present.
+func (r rawContentPart) anthropicSource() (string, error) {
+	if len(r.Source) == 0 || string(r.Source) == "null" {
+		return "", nil
+	}
+	var src struct {
+		Type      string `json:"type"`
+		MediaType string `json:"media_type"`
+		Data      string `json:"data"`
+		URL       string `json:"url"`
+	}
+	if err := json.Unmarshal(r.Source, &src); err != nil {
+		return "", fmt.Errorf("image source must be an object")
+	}
+	if src.URL != "" {
+		return src.URL, nil
+	}
+	if src.Data == "" {
+		return "", nil
+	}
+	mediaType := src.MediaType
+	if mediaType == "" {
+		mediaType = "image/png"
+	}
+	return "data:" + mediaType + ";base64," + src.Data, nil
+}
+
 type Tool struct {
 	Type     string       `json:"type"` // "function"
 	Function ToolFunction `json:"function"`
@@ -292,11 +403,21 @@ type StreamDelta struct {
 
 // MODELS 列表
 type ModelInfo struct {
-	ID            string `json:"id"`
-	Object        string `json:"object"`
-	Created       int64  `json:"created"`
-	OwnedBy       string `json:"owned_by"`
-	ContextWindow int    `json:"context_window,omitempty"`
+	ID               string   `json:"id"`
+	Object           string   `json:"object"`
+	Created          int64    `json:"created"`
+	OwnedBy          string   `json:"owned_by"`
+	ContextWindow    int      `json:"context_window,omitempty"`
+	Name             string   `json:"name,omitempty"`
+	Aliases          []string `json:"aliases,omitempty"`
+	Hidden           bool     `json:"hidden,omitempty"`
+	MaxOutputTokens  int      `json:"max_output_tokens,omitempty"`
+	InputModalities  []string `json:"input_modalities,omitempty"`
+	ReasoningEfforts []string `json:"reasoning_efforts,omitempty"`
+	ZDR              *bool    `json:"zdr,omitempty"`
+	Category         string   `json:"category,omitempty"`
+	MinimumPlan      *string  `json:"minimum_plan,omitempty"`
+	MinimumPlanSet   bool     `json:"-"`
 }
 
 type ModelList struct {
@@ -304,17 +425,72 @@ type ModelList struct {
 	Data   []ModelInfo `json:"data"`
 }
 
-// CCProviderModel CC API /provider/v1/models 返回的单个模型
+// CCProviderModel CC API /provider/v1/models（含 ?view=client）返回的单个模型
 type CCProviderModel struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	ContextLength int    `json:"context_length"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Aliases          []string `json:"aliases,omitempty"`
+	Hidden           bool     `json:"hidden,omitempty"`
+	ContextLength    int      `json:"context_length"`
+	MaxOutputTokens  int      `json:"maxOutputTokens,omitempty"`
+	InputModalities  []string `json:"inputModalities,omitempty"`
+	ReasoningEfforts []string `json:"reasoningEfforts,omitempty"`
+	ZDR              *bool    `json:"zdr,omitempty"`
+	Category         string   `json:"category,omitempty"`
+	MinimumPlan      *string  `json:"minimumPlan,omitempty"`
+	MinimumPlanSet   bool     `json:"-"`
 }
 
-// CCProviderModelList CC API /provider/v1/models 响应
+// UnmarshalJSON decodes CCProviderModel while distinguishing omitted minimumPlan
+// from an explicit JSON null (minimumPlan: null).
+func (m *CCProviderModel) UnmarshalJSON(data []byte) error {
+	type ccProviderModelAlias CCProviderModel
+	var raw struct {
+		ccProviderModelAlias
+		ContextWindowAlt int             `json:"contextWindow"`
+		ContextLengthAlt int             `json:"contextLength"`
+		RawMinimumPlan   json.RawMessage `json:"minimumPlan"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*m = CCProviderModel(raw.ccProviderModelAlias)
+	if m.ContextLength == 0 {
+		if raw.ContextLengthAlt > 0 {
+			m.ContextLength = raw.ContextLengthAlt
+		} else if raw.ContextWindowAlt > 0 {
+			m.ContextLength = raw.ContextWindowAlt
+		}
+	}
+	if len(raw.RawMinimumPlan) > 0 {
+		m.MinimumPlanSet = true
+		var plan *string
+		if err := json.Unmarshal(raw.RawMinimumPlan, &plan); err != nil {
+			return err
+		}
+		m.MinimumPlan = plan
+	} else {
+		m.MinimumPlanSet = false
+		m.MinimumPlan = nil
+	}
+	return nil
+}
+
+// CCProviderModelList CC API /provider/v1/models 响应（支持旧版 data 与 ?view=client 的 models 格式）
 type CCProviderModelList struct {
-	Object string            `json:"object"`
-	Data   []CCProviderModel `json:"data"`
+	Object              string            `json:"object,omitempty"`
+	Data                []CCProviderModel `json:"data,omitempty"`
+	CatalogVersion      string            `json:"catalogVersion,omitempty"`
+	RefreshAfterSeconds int               `json:"refreshAfterSeconds,omitempty"`
+	Models              []CCProviderModel `json:"models,omitempty"`
+}
+
+// Items returns the model slice from either ?view=client (models) or legacy (data).
+func (l CCProviderModelList) Items() []CCProviderModel {
+	if l.Models != nil {
+		return l.Models
+	}
+	return l.Data
 }
 
 // ============================================================================
@@ -323,10 +499,11 @@ type CCProviderModelList struct {
 
 type CCRequest struct {
 	Config         CCConfig `json:"config"`
-	Memory         string   `json:"memory"`
-	Taste          string   `json:"taste"`
+	Memory         any      `json:"memory"`
+	Taste          any      `json:"taste"`
 	Skills         any      `json:"skills"`
 	PermissionMode string   `json:"permissionMode"`
+	ThreadID       string   `json:"threadId,omitempty"`
 	Params         CCParams `json:"params"`
 }
 
@@ -343,12 +520,14 @@ type CCConfig struct {
 }
 
 type CCParams struct {
-	Model     string   `json:"model"`
-	Messages  []CCMsg  `json:"messages"`
-	Tools     []CCTool `json:"tools"`
-	System    string   `json:"system,omitempty"`
-	MaxTokens int      `json:"max_tokens"`
-	Stream    bool     `json:"stream"`
+	Model           string   `json:"model"`
+	Messages        []CCMsg  `json:"messages"`
+	Tools           []CCTool `json:"tools"`
+	System          string   `json:"system,omitempty"`
+	MaxTokens       int      `json:"max_tokens"`
+	Stream          bool     `json:"stream"`
+	Temperature     *float64 `json:"temperature,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 }
 
 type CCMsg struct {
@@ -359,7 +538,8 @@ type CCMsg struct {
 type CCPart struct {
 	Type       string          `json:"type"`
 	Text       string          `json:"text,omitempty"`
-	Source     map[string]any  `json:"source,omitempty"`
+	Image      string          `json:"image,omitempty"`
+	MimeType   string          `json:"mimeType,omitempty"`
 	ToolCallID string          `json:"toolCallId,omitempty"`
 	ToolName   string          `json:"toolName,omitempty"`
 	Input      json.RawMessage `json:"input,omitempty"`
@@ -372,7 +552,6 @@ type CCOutput struct {
 }
 
 type CCTool struct {
-	Type        string         `json:"type"`
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema,omitempty"`
@@ -380,21 +559,24 @@ type CCTool struct {
 
 // CC SSE 事件
 type CCStreamEvent struct {
-	Type            string   `json:"type"`
-	ID              string   `json:"id,omitempty"`
-	MessageID       string   `json:"messageId,omitempty"`
-	Text            string   `json:"text,omitempty"`
-	Delta           string   `json:"delta,omitempty"`
-	ToolCallID      string   `json:"toolCallId,omitempty"`
-	ToolName        string   `json:"toolName,omitempty"`
-	Input           any      `json:"input,omitempty"`
-	Args            any      `json:"args,omitempty"`
-	Arguments       any      `json:"arguments,omitempty"`
-	FinishReason    string   `json:"finishReason,omitempty"`
-	RawFinishReason string   `json:"rawFinishReason,omitempty"`
-	Usage           *CCUsage `json:"usage,omitempty"`
-	TotalUsage      *CCUsage `json:"totalUsage,omitempty"`
-	Error           any      `json:"error,omitempty"`
+	Type             string         `json:"type"`
+	ID               string         `json:"id,omitempty"`
+	MessageID        string         `json:"messageId,omitempty"`
+	Text             string         `json:"text,omitempty"`
+	Delta            string         `json:"delta,omitempty"`
+	ToolCallID       string         `json:"toolCallId,omitempty"`
+	ToolName         string         `json:"toolName,omitempty"`
+	Input            any            `json:"input,omitempty"`
+	Args             any            `json:"args,omitempty"`
+	Arguments        any            `json:"arguments,omitempty"`
+	FinishReason     string         `json:"finishReason,omitempty"`
+	RawFinishReason  string         `json:"rawFinishReason,omitempty"`
+	Usage            *CCUsage       `json:"usage,omitempty"`
+	TotalUsage       *CCUsage       `json:"totalUsage,omitempty"`
+	CacheWriteTokens int            `json:"cacheWriteTokens,omitempty"`
+	ProviderExecuted bool           `json:"providerExecuted,omitempty"`
+	ProviderMetadata map[string]any `json:"providerMetadata,omitempty"`
+	Error            any            `json:"error,omitempty"`
 
 	// Presence is tracked separately because omitted and explicit null both
 	// decode to nil, but neither may be fabricated into executable {} input.

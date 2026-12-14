@@ -9,7 +9,7 @@ import (
 
 func TestUsageCountersIsolatedByGateway(t *testing.T) {
 	usage := &UsageTracker{}
-	acct := newAccount("shared", "shared-key", true)
+	acct := newAccount("shared", "shared-key", true, 0)
 
 	usage.RecorderWithGateway(GatewayCmdcode, acct.ID, "").Record(10, 20, 0, 0)
 	usage.RecorderForGateway(GatewayOpencode, acct, "").Record(1, 2, 3, 4)

@@ -141,7 +141,7 @@ func handleSystemOne(cc *CCClient, usage *UsageTracker) http.HandlerFunc {
 			return
 		}
 
-		resp, acct, err := cc.postWithFailover(r.Context(), systemOneUpstreamPath, body)
+		resp, acct, err := cc.postWithFailover(r.Context(), systemOneUpstreamPath, body, ccPostOptions{})
 		if err != nil {
 			var upstreamErr *upstreamAPIError
 			if errors.As(err, &upstreamErr) {
