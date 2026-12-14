@@ -301,7 +301,7 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest) (*http.Response, 
 	})
 }
 
-// ccGeneratePath is Command Code's generation endpoint (official CLI 1.95.0+).
+// ccGeneratePath is Command Code's generation endpoint (official CLI 1.95.0+; Go plan requires 1.96.0+).
 const ccGeneratePath = "/v1/generate"
 
 // ccPostOptions carries the per-request routing inputs for postWithFailover.
@@ -552,9 +552,9 @@ func decodeSSEEvent(payload string) (CCStreamEvent, error) {
 // ccCLIVersion is reported as x-command-code-version on every upstream request.
 // Keep it aligned with the command-code release the wire format below was
 // verified against.
-// Last verified against command-code 1.95.0 (/v1/generate, tool-call and
+// Last verified against command-code 1.96.1 (/v1/generate, tool-call and
 // reasoning events, /v1/whoami, /v1/billing/* and /v1/usage/summary).
-const ccCLIVersion = "1.95.0"
+const ccCLIVersion = "1.96.1"
 
 // ccCLIEnvironment mirrors the official CLI's x-cli-environment value.
 const ccCLIEnvironment = "production"
