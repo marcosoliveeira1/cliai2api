@@ -86,6 +86,10 @@ type QuotaSnapshot struct {
 	LastChecked *time.Time `json:"last_checked,omitempty"`
 	LastError   string     `json:"last_error,omitempty"`
 	Failures    []string   `json:"failures,omitempty"`
+
+	// orgID is the whoami org of the last fetch, reused for the daily cost
+	// queries; it is not persisted.
+	orgID string
 }
 
 // Blocked reports whether a window currently blocks the account.
@@ -460,6 +464,7 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 		}
 		orgID = strField(org, "id")
 	}
+	snap.orgID = orgID
 
 	// 2. billing/credits → balances + rolling windows.
 	planIDFallback := ""
@@ -620,6 +625,15 @@ func (s *QuotaService) RefreshAccount(ctx context.Context, acct *Account) *Quota
 	snap.LastError = ""
 	s.usage.SetQuota(acct.ID, snap)
 	acct.ApplyQuotaThreshold(snap.TotalRemainingCredits())
+	var periodStart *time.Time
+	if snap.Plan != nil {
+		periodStart = snap.Plan.CurrentPeriodStart
+	}
+	// Daily costs use the same credential; run them outside the lifecycle
+	// lock, which only guards publishing the snapshot.
+	gatewayLifecycleMu.Unlock()
+	refreshDailyCosts(ctx, s.client, s.cc.BaseURLValue(), acct, snap.orgID, periodStart, s.usage)
+	gatewayLifecycleMu.Lock()
 	s.persist()
 	return snap
 }

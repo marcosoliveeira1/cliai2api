@@ -1447,6 +1447,7 @@
             <option value="requests" data-i18n="common.requests">Requests</option>
             <option value="input" data-i18n="keys.usageInput">Input</option>
             <option value="output" data-i18n="keys.usageOutput">Output</option>
+            <option value="cost" data-i18n="usage.mCost">Cost (US$)</option>
           </select>
         </label>
         <p class="hint viz-range" id="uv-range"></p>
@@ -1462,7 +1463,7 @@
         <div class="panel-head"><h2 data-i18n="usage.byModel">By model</h2></div>
         <div class="viz-chart" id="uv-models"></div>
       </div>
-      <p class="hint" data-i18n="usage.hint">Days are UTC. Input includes cached tokens. Credits come from the upstream billing summary and cover the whole account, not a single key.</p>
+      <p class="hint" data-i18n="usage.hint">Days are UTC. Input includes cached tokens. Credits come from the upstream billing summary and cover the whole account, not a single key. Cost is exact per Command Code account and day; split by key or model it is apportioned by tokens, so an estimate.</p>
     </section>
 
     <!-- Settings -->
@@ -1798,7 +1799,10 @@ const I18N = {
     "usage.byDayKey": "Daily usage by key",
     "usage.byModel": "By model",
     "usage.showTable": "Show as table",
-    "usage.hint": "Days are UTC. Input includes cached tokens. Credits come from the upstream billing summary and cover the whole account, not a single key.",
+    "usage.hint": "Days are UTC. Input includes cached tokens. Credits come from the upstream billing summary and cover the whole account, not a single key. Cost is exact per Command Code account and day; split by key or model it is apportioned by tokens, so an estimate.",
+    "usage.mCost": "Cost (US$)",
+    "usage.cardCost": "Cost in window",
+    "usage.cardCostSub": "{pct} matched to keys",
     "usage.cardRequests": "Requests",
     "usage.cardInput": "Input tokens",
     "usage.cardOutput": "Output tokens",
@@ -2169,7 +2173,10 @@ const I18N = {
     "usage.byDayKey": "按密钥统计每日用量",
     "usage.byModel": "按模型统计",
     "usage.showTable": "以表格显示",
-    "usage.hint": "日期为 UTC。输入包含缓存命中的 tokens。额度来自上游计费汇总，统计的是整个账号而非单个密钥。",
+    "usage.hint": "日期为 UTC。输入包含缓存命中的 tokens。额度来自上游计费汇总，统计的是整个账号而非单个密钥。费用按 Command Code 账号和日期精确统计；按密钥或模型拆分时按 tokens 比例分摊，仅为估算。",
+    "usage.mCost": "费用（US$）",
+    "usage.cardCost": "窗口内费用",
+    "usage.cardCostSub": "{pct} 已归属到密钥",
     "usage.cardRequests": "请求数",
     "usage.cardInput": "输入 tokens",
     "usage.cardOutput": "输出 tokens",
@@ -3720,11 +3727,17 @@ function usageMetric(r, metric) {
     case "requests": return r.requests || 0;
     case "input": return r.prompt_tokens || 0;
     case "output": return r.completion_tokens || 0;
+    case "cost": return r.cost || 0;
     default: return (r.prompt_tokens || 0) + (r.completion_tokens || 0);
   }
 }
 
-function fmtMetric(v, metric) { return metric === "requests" ? fmtInt(v) : fmtTokens(v); }
+function fmtCost(v) { return "$" + (v > 0 && v < 1 ? v.toFixed(3) : (v || 0).toFixed(2)); }
+
+function fmtMetric(v, metric) {
+  if (metric === "cost") return fmtCost(v);
+  return metric === "requests" ? fmtInt(v) : fmtTokens(v);
+}
 
 function fmtPct(part, whole) { return whole ? (part * 100 / whole).toFixed(1) + "%" : "—"; }
 
@@ -3840,13 +3853,14 @@ function renderUsage() {
   const idx = {};
   series.forEach((s, i) => s.ids.forEach(id => { idx[id] = i; }));
   // grid[day][seriesIndex] = counters
-  const grid = Object.fromEntries(days.map(day => [day, series.map(() => ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 }))]));
+  const grid = Object.fromEntries(days.map(day => [day, series.map(() => ({ requests: 0, prompt_tokens: 0, completion_tokens: 0, cost: 0 }))]));
   for (const r of rows) {
     const cell = grid[r.day] && grid[r.day][idx[r.key_id]];
     if (!cell) continue;
     cell.requests += r.requests || 0;
     cell.prompt_tokens += r.prompt_tokens || 0;
     cell.completion_tokens += r.completion_tokens || 0;
+    cell.cost += r.cost || 0;
   }
   $("#uv-legend").innerHTML = series.map(s =>
     `<span><span class="sw" style="background:${s.color}"></span>${esc(s.name)}</span>`).join("");
@@ -3871,6 +3885,11 @@ function renderUsageCards(u) {
     card(t("usage.cardCache"), fmtTokens(tot.cache_read_tokens),
       t("usage.cardCacheSub", { pct: fmtPct(tot.cache_read_tokens || 0, tot.prompt_tokens || 0) }));
   if (top && top.v > 0) html += card(t("usage.cardTop"), top.name, t("usage.cardTopSub", { pct: fmtPct(top.v, tokens) }));
+  // Cost: exact upstream spend per account and day within the window.
+  const cost = u.daily.cost;
+  if (cost && cost.total > 0) {
+    html += card(t("usage.cardCost"), fmtCost(cost.total), t("usage.cardCostSub", { pct: fmtPct(cost.attributed, cost.total) }));
+  }
   // Credits: the upstream's account-wide figure for the current billing period.
   let used = 0, cap = 0, wUsed = 0, wCap = 0, any = false;
   for (const a of u.accounts) {
@@ -3971,8 +3990,8 @@ function renderModelChart(rows, metric) {
   const TOP = 10;
   let shown = items.slice(0, TOP);
   if (items.length > TOP) {
-    const agg = { model: t("usage.other"), requests: 0, prompt_tokens: 0, completion_tokens: 0, cache_read_tokens: 0 };
-    for (const x of items.slice(TOP)) for (const k of ["requests", "prompt_tokens", "completion_tokens", "cache_read_tokens"]) agg[k] += x.r[k] || 0;
+    const agg = { model: t("usage.other"), requests: 0, prompt_tokens: 0, completion_tokens: 0, cache_read_tokens: 0, cost: 0 };
+    for (const x of items.slice(TOP)) for (const k of ["requests", "prompt_tokens", "completion_tokens", "cache_read_tokens", "cost"]) agg[k] += x.r[k] || 0;
     shown = shown.concat([{ r: agg, v: usageMetric(agg, metric) }]);
   }
   const total = items.reduce((a, x) => a + x.v, 0);

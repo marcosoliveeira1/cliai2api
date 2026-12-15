@@ -70,7 +70,7 @@ func handleAdminUsageHistory(pool *AccountPool, keys *ClientKeyPool, usage *Usag
 			from = usageDay(now.AddDate(0, 0, -(days - 1)))
 		}
 
-		rows, total := usage.QueryHistory(from, to, group)
+		rows, total, cost := usage.QueryHistoryWithCost(from, to, group)
 		if group.Key {
 			for i := range rows {
 				rows[i].KeyName = clientKeyDisplayName(keys, rows[i].ClientKeyID)
@@ -88,6 +88,7 @@ func handleAdminUsageHistory(pool *AccountPool, keys *ClientKeyPool, usage *Usag
 			"group":          group.String(),
 			"rows":           rows,
 			"total":          total,
+			"cost":           cost,
 			"retention_days": usageHistoryRetentionDays,
 		}
 		if periodName != "" {

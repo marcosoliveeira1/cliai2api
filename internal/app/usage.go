@@ -35,6 +35,9 @@ type UsageTracker struct {
 	// history holds per-UTC-day counters keyed by usageHistoryKey (client key
 	// + gateway + model); see usage_history.go. Guarded by accMu.
 	history map[string]map[string]*UsageCounters
+	// dailyCosts is account ID → UTC day → upstream cost; see usage_cost.go.
+	// Guarded by accMu.
+	dailyCosts map[string]map[string]DailyCost
 }
 
 type UsageCounters struct {
@@ -458,6 +461,8 @@ type persistedUsage struct {
 	Quotas map[string]*QuotaSnapshot `json:"quotas,omitempty"`
 	// History is admin-only too: day → usageHistoryKey → counters.
 	History map[string]map[string]UsageSnapshotEntry `json:"history,omitempty"`
+	// DailyCosts is account ID → UTC day → upstream cost.
+	DailyCosts map[string]map[string]DailyCost `json:"daily_costs,omitempty"`
 }
 
 // TotalTokens returns prompt + completion (not counting cache separately)
@@ -515,6 +520,7 @@ func loadUsage() *UsageTracker {
 		u.quotas[id] = q
 	}
 	u.restoreHistoryLocked(snap.History)
+	u.restoreDailyCostsLocked(snap.DailyCosts)
 	u.accMu.Unlock()
 	return u
 }
@@ -523,7 +529,7 @@ func (u *UsageTracker) save() error {
 	u.saveMu.Lock()
 	defer u.saveMu.Unlock()
 
-	snap := persistedUsage{UsageSnapshot: u.Snapshot(), Quotas: u.quotaSnapshot(), History: u.historySnapshot()}
+	snap := persistedUsage{UsageSnapshot: u.Snapshot(), Quotas: u.quotaSnapshot(), History: u.historySnapshot(), DailyCosts: u.dailyCostsSnapshot()}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err

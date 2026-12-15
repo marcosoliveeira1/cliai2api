@@ -153,6 +153,9 @@ type UsageHistoryRow struct {
 	AccountID   string `json:"account_id,omitempty"`
 	AccountName string `json:"account_name,omitempty"`
 	UsageSnapshotEntry
+	// Cost is the Command Code cost apportioned to this row by tokens: exact
+	// per account and day, estimated for any finer split (key, model).
+	Cost float64 `json:"cost,omitempty"`
 }
 
 // usageHistoryGroup selects which dimensions a query keeps.
@@ -209,11 +212,29 @@ func (g usageHistoryGroup) String() string {
 // QueryHistory sums the UTC days in [from, to] (inclusive, YYYY-MM-DD) by the
 // requested dimensions. Rows come sorted by day, then by tokens descending.
 func (u *UsageTracker) QueryHistory(from, to string, group usageHistoryGroup) ([]UsageHistoryRow, UsageSnapshotEntry) {
+	rows, total, _ := u.QueryHistoryWithCost(from, to, group)
+	return rows, total
+}
+
+// HistoryCost totals the window's Command Code cost: Total is exact (every
+// stored account day), Attributed is the part that matched recorded traffic
+// and so shows up in the rows.
+type HistoryCost struct {
+	Total      float64 `json:"total"`
+	Attributed float64 `json:"attributed"`
+}
+
+// QueryHistoryWithCost is QueryHistory plus each row's apportioned cost.
+func (u *UsageTracker) QueryHistoryWithCost(from, to string, group usageHistoryGroup) ([]UsageHistoryRow, UsageSnapshotEntry, HistoryCost) {
 	type rowKey struct{ day, key, gateway, model, account string }
 	sums := map[rowKey]*UsageSnapshotEntry{}
+	costs := map[rowKey]float64{}
 	var total UsageSnapshotEntry
+	var cost HistoryCost
 
 	u.accMu.Lock()
+	costIdx := u.costIndexLocked(from, to)
+	cost.Total = costIdx.exactTotal()
 	for day, bucket := range u.history {
 		if day < from || day > to {
 			continue
@@ -247,13 +268,17 @@ func (u *UsageTracker) QueryHistory(from, to string, group usageHistoryGroup) ([
 			}
 			acc.addEntry(e)
 			total.addEntry(e)
+			if share := costIdx.share(day, accountID, e.PromptTokens+e.CompletionTokens); share > 0 {
+				costs[rk] += share
+				cost.Attributed += share
+			}
 		}
 	}
 	u.accMu.Unlock()
 
 	rows := make([]UsageHistoryRow, 0, len(sums))
 	for rk, e := range sums {
-		rows = append(rows, UsageHistoryRow{Day: rk.day, ClientKeyID: rk.key, Gateway: rk.gateway, Model: rk.model, AccountID: rk.account, UsageSnapshotEntry: *e})
+		rows = append(rows, UsageHistoryRow{Day: rk.day, ClientKeyID: rk.key, Gateway: rk.gateway, Model: rk.model, AccountID: rk.account, UsageSnapshotEntry: *e, Cost: costs[rk]})
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Day != rows[j].Day {
@@ -272,7 +297,7 @@ func (u *UsageTracker) QueryHistory(from, to string, group usageHistoryGroup) ([
 		}
 		return rows[i].Model < rows[j].Model
 	})
-	return rows, total
+	return rows, total, cost
 }
 
 func (e *UsageSnapshotEntry) addEntry(o UsageSnapshotEntry) {
