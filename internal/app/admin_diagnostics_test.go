@@ -299,6 +299,40 @@ func TestAdminAccountTestZenFailurePreservesMessageAndRetryAfter(t *testing.T) {
 	}
 }
 
+// The account test probes a nonexistent model: Zen answers 400 "Model is
+// unavailable" for a valid key (401 for a bad one), so that 400 means the
+// credential works and must be reported as ok.
+func TestAdminAccountTestZenModelUnavailableMeansKeyOK(t *testing.T) {
+	fake := newZenFake(t, func(call int, r *http.Request) (int, map[string]string, string) {
+		if r.Header.Get("Authorization") != "Bearer zen-good-key" {
+			return http.StatusUnauthorized, nil, `{"error":{"type":"authentication_error","message":"Invalid credential"}}`
+		}
+		return http.StatusBadRequest, nil, `{"error":{"type":"error","message":"Model is unavailable."}}`
+	})
+	srv, _, _ := gatewayDiscoverEnv(t, fake.srv.URL)
+	for _, tc := range []struct {
+		key    string
+		ok     bool
+		status int
+	}{{"zen-good-key", true, 400}, {"zen-bad-key", false, 401}} {
+		_, created := adminRequest(t, srv, "POST", "/admin/api/accounts", "admin-pass-123",
+			map[string]any{"name": tc.key, "api_key": tc.key, "gateway": "zen"})
+		id := created["id"].(string)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/admin/api/accounts/"+id+"/test", nil)
+		req.Header.Set("Authorization", "Bearer admin-pass-123")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body accountTestResult
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || body.OK != tc.ok || body.Status != tc.status {
+			t.Fatalf("%s: http %d body %+v, want ok=%v status=%d", tc.key, resp.StatusCode, body, tc.ok, tc.status)
+		}
+	}
+}
+
 // GW-07 AC2: Playground selected-key does exactly 1 request on 1 key without
 // failover, cooldown, or RecordSuccess/RecordFailure. Fake 403 on the only
 // key: key_test=rejected and the account shows no cooldown.

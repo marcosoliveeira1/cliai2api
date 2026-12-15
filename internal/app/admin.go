@@ -975,16 +975,23 @@ func handleAdminAccountTest(pool *AccountPool, zenPool *AccountPool, cc *CCClien
 				base = defaultZenBaseURL
 			}
 			status, respBody, retryAfter, requestID, latency, derr := zenDiagnosticRequest(r.Context(), base, acct.APIKey, "diagnostic-probe", []Message{{Role: "user", Content: TextContent("ping")}})
-			_ = latency
 			if derr == nil {
 				recordUpstreamAttempt(gateway, acct.ID, status, string(keyTestUsable), nil)
-				writeAdminJSON(w, 200, accountTestResult{OK: true, Status: status, Models: responseModelCount(respBody)})
+				writeAdminJSON(w, 200, accountTestResult{OK: true, Status: status, LatencyMS: latency.Milliseconds(), Models: responseModelCount(respBody)})
 				return
 			}
 			var diagErr *diagnosticUpstreamError
 			var apiErr *upstreamAPIError
 			if isDiagErr(derr, &diagErr) && diagErr.apiErr != nil {
 				apiErr = diagErr.apiErr
+				// The probe asks for a model that does not exist, so a valid key
+				// gets "Model is unavailable" (400/404) while a bad one gets 401:
+				// the model rejection proves the credential was accepted, at no cost.
+				if apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusNotFound {
+					recordUpstreamAttempt(gateway, acct.ID, apiErr.Status, string(keyTestUsable), nil)
+					writeAdminJSON(w, 200, accountTestResult{OK: true, Status: apiErr.Status, LatencyMS: latency.Milliseconds()})
+					return
+				}
 				recordUpstreamAttempt(gateway, acct.ID, apiErr.Status, string(classifyKeyTest(apiErr.Status, false)), derr)
 				// Report the upstream failure in the body (like the cmdcode probe):
 				// echoing a 401 would read as an expired admin session and sign
